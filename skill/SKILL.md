@@ -1,6 +1,6 @@
 ---
 name: csw-task
-version: 3.13.0
+version: 3.14.0
 description: 营事编集室「任务流转服务」客户端 + 编辑部协作协议（v3：daily_news v11 十一阶段、引擎单写群播报）。当 agent 需要在工作流里干活时使用：被群消息 @ 唤醒后查任务、接单、下载上游、干活并一步提交产出或补件；（主编）触发实例、派工、审核、定点编辑、录入授权、代录 Van 决定、取消与重开。封装运行面 HTTP API（bearer 鉴权 / 幂等 / 一步式上传提交），agent 不自己拼 HTTP。触发词：触发流程、开批次、我的任务、接单、提交产出、补件、派工、审核、退回、定点编辑、授权、任务进度、编辑部群、CSW 任务流转。
 ---
 
@@ -36,7 +36,7 @@ description: 营事编集室「任务流转服务」客户端 + 编辑部协作�
 |---|---|---|
 | trigger | 主编 / 调度器 | `POST /api/v1/workflows/{key}/runs` `{subject,title?,inputs?}` → `{run_id,subject,status,tasks[]}` |
 | workflows | 主编 / 调度器 | `GET /api/v1/workflows` |
-| inbox | 主编 | `GET /api/v1/me/inbox` → `{dispatch_queue, review_queue, failed_queue, my_tasks}` |
+| inbox | 主编 | `GET /api/v1/me/inbox` → `{dispatch_queue, review_queue, failed_queue, my_tasks, stalled_runs}` |
 | dispatch | 主编 | `POST /api/v1/tasks/{id}/dispatch` `{editor_note, upstreams?}` |
 | review | 主编 | `POST /api/v1/deliverables/{id}/reviews` `{verdict, comment?, return_direction?, return_location?, decision_type?, source_quote?, items?, expected_version?}` |
 | authorize | 主编 | `POST /api/v1/runs/{id}/authorizations` `{scope, source_quote, expires_at?}` · `DELETE …/authorizations/{scope}` · `GET …/authorizations` |
@@ -137,8 +137,8 @@ curl -fsS -X POST "$BASE/api/v1/tasks/$TASK_ID/deliverables" -H "Authorization: 
 
 引擎是事件驱动的：**你这一轮一结束，就只有下一条群消息或定时推进才能再叫醒你**。所以每次醒来（被 @、定时推进、提醒）都按这四条做：
 
-1. **先看全部待办**：`inbox` 的 `review_queue` / `dispatch_queue` / `failed_queue` / `my_tasks` 全看一遍，不只看叫醒你的那一条。忙的时候进来的 @ 可能被并进了上一轮——所以**每轮收尾前再查一次 `inbox`**，有新的接着做。
-2. **能做完的在这一轮里做完**：待审的给出结论（通过或退回），就绪的派工，失败的重开或取消，自产任务（07）连续做到 `submit`。
+1. **先看全部待办**：`inbox` 的 `review_queue` / `dispatch_queue` / `failed_queue` / `my_tasks` / `stalled_runs` 全看一遍，不只看叫醒你的那一条。忙的时候进来的 @ 可能被并进了上一轮——所以**每轮收尾前再查一次 `inbox`**，有新的接着做。
+2. **能做完的在这一轮里做完**：待审的给出结论（通过或退回），就绪的派工，失败的重开或取消，整期停滞的接出下一步（§4.7），自产任务（07）连续做到 `submit`。
 3. **不以心跳或进度汇报结束一轮**：心跳只证明你还在，不是进展。只有三种情况可以停：交出去了；需要 Van 的决定（已按 §4.3 代录请求）；做不了（已 `fail` 写明原因）。
 4. **活太大一轮做不完时**，先交能交的最小完整版本（例如 07 先按已写成的条目整合出可审版本），不要一小步一小步挪——每次被叫醒只挪一步，一个阶段会拖上几个小时（09-29 r56 #594）。
 
@@ -219,6 +219,11 @@ curl -fsS -X POST "$BASE/api/v1/tasks/$TASK_ID/deliverables" -H "Authorization: 
 - **失败**：`inbox.failed_queue` → 看 `fail_reason` → `reopen`（reason 写清换什么办法，任务回 ready，由你重新派工）或 `cancel`。
 - **重开已通过的任务**（如 Van 事后改主意）：`reopen` → 回 ready → 重新派工；已完成的 run 自动回到进行中。
 - **取消**：`cancel` 连带取消尚未开始的下游，用于本期不做的支线。
+- **整期停滞**：`inbox.stalled_runs` 列出你是中枢、已 15 分钟以上没人在动、还没走完的 run，`pending` 是卡点（附退回方向与位置或失败原因）。退回的任务记在执行者名下，其他四个队列都看不到它，只能在这里看到。每个停滞的 run 都要在这一轮接出下一步：
+  - 退回后执行者在等你给的东西（期号、材料、口径）：能自己查的这一轮查好，经 `notices`（§5.0）@执行者交接；
+  - 要 Van 定：经 `notices` @Van 问一个能直接回答的问题（要什么、为什么要、不回复默认怎么办），不写内部任务号和流程术语。已经问过、Van 没看懂或没回复，就换个说法再问，或按默认推进；
+  - 失败的按上一条处置；确实不做了就 `cancel`，或明确宣布本期停止。
+  - 只回一句「继续等」不算处置。引擎的整期停滞提醒会按 15 / 45 / 105 / 225 分钟重复 @你，最多 4 次（11-04 r98：退回等期号后定时推进看不到它，主编在群里说「这应由我先查」却没去查，整期停了 3 小时）。
 
 ### 4.8 自产任务（07-内容整合稿）
 

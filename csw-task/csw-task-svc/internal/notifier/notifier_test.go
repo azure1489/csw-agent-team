@@ -3,6 +3,7 @@ package notifier
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -420,5 +421,34 @@ func TestHubNoticeAtsAllRecipientsIncludingVan(t *testing.T) {
 	want := `【r80·主编】<at user_id="` + openVan + `">Van</at> <at user_id="` + openCollector + `">情报收集员</at> 请确认风林火山是否接受两图例外`
 	if text != want {
 		t.Fatalf("got  %q\nwant %q", text, want)
+	}
+}
+
+// TestRunStalledTextCountsReminders 整期停滞按退避重复提醒：首次不标次数，第 2 次起标出，最后一次说明之后不再提醒；
+// 分钟数是实际静默时长，并提示中枢把退回后执行者在等的东西（期号、材料、决定）这一轮给出。
+func TestRunStalledTextCountsReminders(t *testing.T) {
+	r := roster{"editor": {OpenID: openEditor, Name: "主编"}}
+	text := func(reminder int) string {
+		o := domain.Outbox{EventType: domain.EvtRunStalled, TargetRole: "editor",
+			PayloadJSON: fmt.Sprintf(`{"run_id":98,"hub_role":"editor","minutes":105,"pending":"08-公众号完整审核稿(returned)","reminder":%d,"max_reminders":4}`, reminder)}
+		s, _ := render(o, r)
+		return s
+	}
+	first := text(1)
+	if strings.Contains(first, "次提醒") || !strings.Contains(first, "本期已 105 分钟没有任何人在动，还没走完：08-公众号完整审核稿(returned)") ||
+		!strings.Contains(first, "这一轮就给出") {
+		t.Fatalf("首次：%s", first)
+	}
+	if s := text(3); !strings.Contains(s, "（第 3 次提醒）") || strings.Contains(s, "最后一次") {
+		t.Fatalf("中间：%s", s)
+	}
+	if s := text(4); !strings.Contains(s, "（第 4 次提醒，本次停滞最后一次；之后要有新动作才会再提醒）") {
+		t.Fatalf("最后一次：%s", s)
+	}
+	// 旧 payload（没有 reminder 字段）照旧渲染。
+	o := domain.Outbox{EventType: domain.EvtRunStalled, TargetRole: "editor",
+		PayloadJSON: `{"run_id":44,"hub_role":"editor","minutes":15,"pending":"01-情报逐条(failed)"}`}
+	if s, _ := render(o, r); !strings.Contains(s, "本期已 15 分钟没有任何人在动，还没走完") {
+		t.Fatalf("旧 payload：%s", s)
 	}
 }

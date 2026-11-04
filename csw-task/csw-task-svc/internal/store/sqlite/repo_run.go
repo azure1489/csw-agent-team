@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/azure1489/csw-agent-team/csw-task-svc/internal/domain"
@@ -400,23 +401,48 @@ func (q *Queries) MarkStallNotified(ctx context.Context, id int64, k domain.Stal
 // 同时只看最近 24 小时内还有动静的 run：与任务级 condAckDue / condIdleDue 一致。
 // 漏了这条的代价已经付过——6 月以来 39 个一直挂着的旧 v1 run 一次性全被判停滞并 @ 了中枢。中枢报失败后正是这种状态——任务 failed、下游 blocked，任务级告警全都不触发。
 //
-// **同一次停滞只提醒一次，有了新的业务事件就算新的一次**：比较提醒时刻与最近业务事件，
-// 不靠清标记。原先的 ClearRunStallNotified 从没被调用过，r56 在 05:30 报过一次后就再也不会报（09-28）。
+// **有了新的业务事件就算新的一次停滞**：比较提醒时刻与最近业务事件，不靠清标记。
+// 原先的 ClearRunStallNotified 从没被调用过，r56 在 05:30 报过一次后就再也不会报（09-28）。
+// **同一次停滞按退避重复提醒、有上限**（domain.RunStallRepeatMinutes / RunStallMaxReminders），见 condRunStallDue。
 // 有任务在待审的不算：那是审核方没动，由待审提醒（review_waiting）按档追，这里不重复 @。
 const runStallLastBusiness = `IFNULL((SELECT MAX(e.created_at) FROM events e WHERE e.run_id=r.id
 	AND e.type NOT IN ('run_stalled','overdue','ack_overdue','ack_escalated','task_idle','review_waiting','review_escalated')), r.created_at)`
 
+// runStallReminders 本次停滞已经提醒过几次：最近一次业务事件之后的 run_stalled 事件数。
+const runStallReminders = `(SELECT COUNT(*) FROM events s WHERE s.run_id=r.id AND s.type='run_stalled'
+	AND s.created_at > ` + runStallLastBusiness + `)`
+
+// condRunStalled 只判「此刻是否停滞」，不管提醒过没有：收件箱的 stalled_runs 用它，提醒节奏另由 condRunStallDue 管。
 const condRunStalled = `r.status='active'
-	AND (r.stalled_notified_at IS NULL OR r.stalled_notified_at < ` + runStallLastBusiness + `)
 	AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.run_id=r.id AND t.status IN ('dispatched','in_progress','review'))
 	AND EXISTS (SELECT 1 FROM tasks t WHERE t.run_id=r.id AND t.status IN ('ready','blocked','failed','returned'))
 	AND ` + runStallLastBusiness + ` <= strftime('%Y-%m-%dT%H:%M:%SZ','now',-? || ' minutes')
 	AND ` + runStallLastBusiness + ` >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-24 hours')`
 
-// ListStalledRuns 列整期停滞且尚未提醒的 run。
+// condRunStallDue 停滞且该提醒了：这次停滞还没提醒过（最近业务事件之后没有 run_stalled），
+// 或已提醒 n 次（n < 上限）且距上次提醒已过第 n 档间隔。
+var condRunStallDue = condRunStalled + `
+	AND (` + runStallReminders + ` = 0
+		OR (` + runStallReminders + ` < ` + strconv.Itoa(domain.RunStallMaxReminders) + `
+			AND (r.stalled_notified_at IS NULL
+				OR r.stalled_notified_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now','-' || ` + runStallRepeatCase() + ` || ' minutes'))))`
+
+// runStallRepeatCase 第 n 次提醒之后的间隔：CASE n WHEN 1 THEN 30 WHEN 2 THEN 60 ELSE 120 END。
+func runStallRepeatCase() string {
+	steps := domain.RunStallRepeatMinutes
+	var b strings.Builder
+	b.WriteString("(CASE " + runStallReminders)
+	for i, m := range steps[:len(steps)-1] {
+		fmt.Fprintf(&b, " WHEN %d THEN %d", i+1, m)
+	}
+	fmt.Fprintf(&b, " ELSE %d END)", steps[len(steps)-1])
+	return b.String()
+}
+
+// ListStalledRuns 列整期停滞且到了该提醒的时候的 run（首次，或按退避该重复提醒）。
 func (q *Queries) ListStalledRuns(ctx context.Context) ([]domain.Run, error) {
 	rows, err := q.ex.QueryContext(ctx,
-		`SELECT `+runColsR+` FROM runs r WHERE `+condRunStalled+` ORDER BY r.id`, domain.RunStallMinutes)
+		`SELECT `+runColsR+` FROM runs r WHERE `+condRunStallDue+` ORDER BY r.id`, domain.RunStallMinutes)
 	if err != nil {
 		return nil, err
 	}
@@ -432,16 +458,86 @@ func (q *Queries) ListStalledRuns(ctx context.Context) ([]domain.Run, error) {
 	return out, rows.Err()
 }
 
-// MarkRunStallNotified 条件标记整期停滞「已提醒」：仍停滞且未提醒时才标，返回是否本次标上（同一次停滞只提醒一次）。
+// MarkRunStallNotified 条件标记整期停滞「已提醒」：仍停滞且到了该提醒的时候才标，返回是否本次标上。
+// 并发扫描时只有一方拿到。
 func (q *Queries) MarkRunStallNotified(ctx context.Context, runID int64) (bool, error) {
 	res, err := q.ex.ExecContext(ctx,
 		`UPDATE runs AS r SET stalled_notified_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
-		 WHERE r.id=? AND `+condRunStalled, runID, domain.RunStallMinutes)
+		 WHERE r.id=? AND `+condRunStallDue, runID, domain.RunStallMinutes)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+const runStallStateCols = runColsR + `,
+	CAST((julianday('now') - julianday(` + runStallLastBusiness + `)) * 1440 AS INTEGER),
+	` + runStallReminders
+
+func scanRunStall(s interface{ Scan(...any) error }) (domain.RunStall, error) {
+	var rs domain.RunStall
+	r := &rs.Run
+	var title sql.NullString
+	var createdBy sql.NullInt64
+	var status string
+	err := s.Scan(&r.ID, &r.WorkflowID, &r.WorkflowVer, &r.Subject, &title, &status, &createdBy, &r.TargetCount,
+		&rs.QuietMinutes, &rs.Reminders)
+	r.Title, r.Status, r.CreatedBy = title.String, domain.RunStatus(status), ptrI64(createdBy)
+	return rs, err
+}
+
+// ListRunStalls 列此刻处于整期停滞的 run（不论提醒过没有），带静默分钟数与本次已提醒次数：中枢收件箱用。
+func (q *Queries) ListRunStalls(ctx context.Context) ([]domain.RunStall, error) {
+	rows, err := q.ex.QueryContext(ctx,
+		`SELECT `+runStallStateCols+` FROM runs r WHERE `+condRunStalled+` ORDER BY r.id`, domain.RunStallMinutes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.RunStall
+	for rows.Next() {
+		rs, err := scanRunStall(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rs)
+	}
+	return out, rows.Err()
+}
+
+// GetRunStall 某个 run 此刻的停滞现状；不在停滞返回 sql.ErrNoRows。
+func (q *Queries) GetRunStall(ctx context.Context, runID int64) (domain.RunStall, error) {
+	return scanRunStall(q.ex.QueryRowContext(ctx,
+		`SELECT `+runStallStateCols+` FROM runs r WHERE r.id=? AND `+condRunStalled, runID, domain.RunStallMinutes))
+}
+
+// ListRunPendingTasks 列 run 里还没走完的任务（就绪 / 阻塞 / 失败 / 需返工），按 seq。
+func (q *Queries) ListRunPendingTasks(ctx context.Context, runID int64) ([]domain.Task, error) {
+	rows, err := q.ex.QueryContext(ctx, `SELECT `+taskColsT+` FROM tasks t
+		WHERE t.run_id=? AND t.status IN ('ready','blocked','failed','returned') ORDER BY t.seq, t.item_key`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// LatestReturn 任务最近一次被退回的方向与位置（没有退回过返回 sql.ErrNoRows）。
+func (q *Queries) LatestReturn(ctx context.Context, taskID int64) (direction, location string, err error) {
+	var dir, loc sql.NullString
+	err = q.ex.QueryRowContext(ctx, `SELECT rv.return_direction, rv.return_location FROM reviews rv
+		JOIN deliverables d ON d.id = rv.deliverable_id
+		WHERE d.task_id=? AND rv.verdict='reject' ORDER BY rv.id DESC LIMIT 1`, taskID).Scan(&dir, &loc)
+	return dir.String, loc.String, err
 }
 
 // RunStallSummary 停滞时的卡点摘要：还差哪些阶段、各是什么状态。

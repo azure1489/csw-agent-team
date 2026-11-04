@@ -90,6 +90,13 @@ type Run struct {
 	CreatedBy   *int64
 }
 
+// RunStall 一个正处于整期停滞的 run 的现状：静默了多久、本次停滞已提醒过几次。
+type RunStall struct {
+	Run          Run
+	QuietMinutes int // 距最近一次业务事件的分钟数
+	Reminders    int // 本次停滞（最近业务事件之后）已发出的 run_stalled 提醒数
+}
+
 // Task 阶段任务（从 Stage 快照）。
 type Task struct {
 	StageCode         string

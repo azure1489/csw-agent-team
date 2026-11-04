@@ -81,7 +81,7 @@ CSW_JWT_SECRET=*** CSW_ADMIN_ADDR=:8081 ./bin/adminsrv             # 管理后�
 | POST | `/files`（multipart `file` [+ `object_key`]）· GET `/files/:id` | 通用上传（内容寻址去重 / 或按 `object_key` 语义路径）/ 下载。交付物提交不必再走这里——用下行一步式 |
 | POST | `/tasks/:id/deliverables` | 提交产出（version 服务端自增）。**multipart 一步式（推荐）**：`file` + `self_check`/`title`/`summary`/`meta_json`/`upstreams`(JSON)，文件名与存储路径由服务端按 工作流/subject/run/阶段/版本/责任方 派生（合流阶段责任方=产出类型「成品」），agent 不拼路径不算版本；`doc_type` 可省（缺省=阶段 `output_type`）。JSON 两步式（先 `/files` 拿 `file_id`）仍兼容 |
 | GET | `/workflows` · POST `/workflows/:key/runs` | 列 active / 触发实例 |
-| GET | `/me/inbox` | 中枢：派工队列+审核队列+我的合流任务 |
+| GET | `/me/inbox` | 中枢：派工队列+审核队列+失败队列+我的合流任务+整期停滞（`stalled_runs`） |
 | POST | `/tasks/:id/dispatch` | 中枢派工（上游自动预填，可覆盖） |
 | POST | `/deliverables/:id/reviews` | 审核（pass/reject，按闸推进，人工闸代录） |
 

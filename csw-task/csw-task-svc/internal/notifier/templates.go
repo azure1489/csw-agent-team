@@ -170,8 +170,16 @@ func render(o domain.Outbox, r roster) (string, bool) {
 		line = fmt.Sprintf("【r%s·%s】%s %s", run, hubName, strings.Join(ats, " "), p.s("text"))
 	case domain.EvtRunStalled:
 		// run 级事件没有 task / stage，单独成句：整期还活着却没人在动，要中枢接出下一步。
-		line = fmt.Sprintf("【r%s·整期停滞】%s 本期已 %s 分钟没有任何人在动，还没走完：%s。\n报失败或收到退回后要在同一轮接出下一步——重开/重派具体任务，或明确宣布本期停止；只发状态播报不算处置",
-			run, to, p.s("minutes"), or(p.s("pending"), "（无待办任务，可考虑 close 或 abort 收尾）"))
+		// 同一次停滞会按退避重复提醒：第 2 次起标出次数，最后一次说明之后不再提醒。
+		nth := ""
+		if n := p.s("reminder"); n != "" && n != "1" {
+			nth = "（第 " + n + " 次提醒）"
+			if n == p.s("max_reminders") {
+				nth = "（第 " + n + " 次提醒，本次停滞最后一次；之后要有新动作才会再提醒）"
+			}
+		}
+		line = fmt.Sprintf("【r%s·整期停滞】%s 本期已 %s 分钟没有任何人在动%s，还没走完：%s。\n报失败或收到退回后要在同一轮接出下一步——重开/重派具体任务，或明确宣布本期停止；退回后执行者在等你给的东西（期号、材料、决定），这一轮就给出：能自己查的查好交接，要 Van 定的向 Van 问一个能直接回答的问题。只发状态播报不算处置",
+			run, to, p.s("minutes"), nth, or(p.s("pending"), "（无待办任务，可考虑 close 或 abort 收尾）"))
 	default:
 		line = fmt.Sprintf("【r%s·%s】%s %s", run, stage, to, o.EventType)
 	}

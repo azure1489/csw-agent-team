@@ -291,7 +291,7 @@ func (n *Notifier) ScanOverdue(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-// ScanStalledRuns 扫整期停滞的 run 并各提醒中枢一次（同一次停滞只提醒一次），返回本次提醒条数。
+// ScanStalledRuns 扫整期停滞、到了提醒时候的 run 并提醒中枢（同一次停滞按退避重复、有上限），返回本次提醒条数。
 func (n *Notifier) ScanStalledRuns(ctx context.Context) (int, error) {
 	runs, err := n.store.Q().ListStalledRuns(ctx)
 	if err != nil {

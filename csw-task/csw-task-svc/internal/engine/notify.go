@@ -126,6 +126,7 @@ func (e *Engine) NotifyOverdue(ctx context.Context, taskID int64) (bool, error) 
 
 // NotifyRunStalled 整期停滞告警：run 还活着却没有任何人在动，提醒中枢接出下一步。
 // 这是任务级三类告警的补位——中枢报完失败后任务是终态、下游是阻塞，那三类都不会触发。
+// 同一次停滞按退避重复提醒、有上限（domain.RunStallRepeatMinutes / RunStallMaxReminders）。
 func (e *Engine) NotifyRunStalled(ctx context.Context, runID int64) (bool, error) {
 	var sent bool
 	err := e.store.Tx(ctx, func(q *sqlite.Queries) error {
@@ -133,10 +134,12 @@ func (e *Engine) NotifyRunStalled(ctx context.Context, runID int64) (bool, error
 		if err != nil || !ok {
 			return err
 		}
-		run, err := q.GetRun(ctx, runID)
+		// 现状在写本次事件之前读：Reminders 是此前已发的次数，本次是第 Reminders+1 次。
+		stall, err := q.GetRunStall(ctx, runID)
 		if err != nil {
 			return err
 		}
+		run := stall.Run
 		wf, err := q.GetWorkflow(ctx, run.WorkflowID)
 		if err != nil {
 			return err
@@ -145,10 +148,12 @@ func (e *Engine) NotifyRunStalled(ctx context.Context, runID int64) (bool, error
 		if err != nil {
 			return err
 		}
-		detail := map[string]any{"minutes": domain.RunStallMinutes, "subject": run.Subject, "pending": pending}
+		nth := stall.Reminders + 1
+		detail := map[string]any{"minutes": stall.QuietMinutes, "subject": run.Subject, "pending": pending,
+			"reminder": nth, "max_reminders": domain.RunStallMaxReminders}
 		n := &notice{target: wf.HubRoleCode, hub: wf.HubRoleCode,
-			payload: map[string]any{"run_id": run.ID, "subject": run.Subject,
-				"minutes": domain.RunStallMinutes, "pending": pending}}
+			payload: map[string]any{"run_id": run.ID, "subject": run.Subject, "minutes": stall.QuietMinutes,
+				"pending": pending, "reminder": nth, "max_reminders": domain.RunStallMaxReminders}}
 		sent = true
 		return emit(ctx, q, domain.Event{RunID: &run.ID, Type: domain.EvtRunStalled, DetailJSON: evtDetail(detail)}, n)
 	})

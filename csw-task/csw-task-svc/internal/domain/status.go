@@ -153,6 +153,13 @@ const (
 // 任务级告警都以「任务处于已派工 / 进行中」为前提，中枢报完失败后一个活动任务都没有，那三类都不会触发。
 const RunStallMinutes = 15
 
+// 同一次停滞的重复提醒：第 n 次提醒之后隔 RunStallRepeatMinutes[n-1] 分钟再提醒（超出取最后一档），
+// 连同第一次最多 RunStallMaxReminders 次——按最近业务事件算即 15 / 45 / 105 / 225 分钟。之后要有新的业务事件才算新的一次停滞。
+// 只提醒一次时，中枢那一轮决定「继续等」之后整期就再没有人被叫醒（11-04 r98 等期号停了 3 小时，群里 13:04 之后一片安静）。
+var RunStallRepeatMinutes = []int{30, 60, 120}
+
+const RunStallMaxReminders = 4
+
 // StallKind 接续告警类别。
 type StallKind string
 

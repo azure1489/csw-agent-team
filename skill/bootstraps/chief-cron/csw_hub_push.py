@@ -3,6 +3,7 @@
 
 有要主编处理的（待审 / 待派工 / 失败 / 自己手上的任务）且主编此刻没有在跑的回合，
 就输出待办清单 + 本时段标记——每次都不同，这一跳一定会叫醒主编；
+只有整期停滞时不带时段标记，输出只随引擎的提醒次数变化，跟着引擎的退避节奏叫醒；
 没事、或主编正在群聊里干活（有未过期的回合租约），就输出固定的 "0"——不叫醒，不花模型钱。
 09-29：主编只在被 @ 时才动、每轮只挪一小步，03 选题方案拖了一个下午。
 """
@@ -48,8 +49,21 @@ for x in data.get("my_tasks") or []:
     if x.get("status") in ("dispatched", "in_progress", "returned"):
         lines.append(f"我手上 r{x.get('run_id')} 任务#{x.get('id')} {x.get('stage_name')} 状态={x.get('status')} v{x.get('cur_version')}")
 
-if not lines:
+# 整期停滞：我是中枢的 run 没人在动。退回任务记在执行者名下，上面四类都看不到（11-04 r98 退回等期号，定时推进每轮只看到
+# 旧失败任务，停了 3 小时）。这几行不带分钟数、只带引擎已提醒的次数——监控按输出变化唤醒，只剩停滞时就跟着引擎的
+# 退避节奏（15 / 45 / 105 / 225 分钟）醒，不每跳空转。
+stalled = []
+for x in data.get("stalled_runs") or []:
+    parts = []
+    for p in x.get("pending") or []:
+        why = p.get("reason") or p.get("return_direction") or ""
+        parts.append(f"任务#{p.get('task_id')} {p.get('stage_name')}{('·' + p['item_key']) if p.get('item_key') else ''}"
+                     f"（{p.get('status')}，{p.get('role_code')}{('：' + str(why)[:60]) if why else ''}）")
+    stalled.append(f"整期停滞 r{x.get('run_id')}（引擎已提醒 {x.get('reminders')} 次）卡在：{'；'.join(parts) or '无待办任务'}")
+
+if not lines and not stalled:
     print(QUIET)
     sys.exit(0)
-print("主编待办（引擎 /me/inbox，" + time.strftime("%H:%M") + "）：")
-print("\n".join(lines))
+stamp = "，" + time.strftime("%H:%M") if lines else ""
+print("主编待办（引擎 /me/inbox" + stamp + "）：")
+print("\n".join(lines + stalled))

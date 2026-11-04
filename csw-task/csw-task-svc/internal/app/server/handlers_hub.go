@@ -1,13 +1,17 @@
 package server
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/azure1489/csw-agent-team/csw-task-svc/internal/domain"
 	"github.com/azure1489/csw-agent-team/csw-task-svc/internal/engine"
+	"github.com/azure1489/csw-agent-team/csw-task-svc/internal/store/sqlite"
 )
 
 // GET /me/inbox —— 中枢聚合：派工队列 + 审核队列 + 我的（合流）任务
@@ -96,12 +100,71 @@ func (s *Server) handleInbox(c *gin.Context) {
 		myTasks = append(myTasks, toTaskDTO(t))
 	}
 
+	// 整期停滞：我是中枢的 run 已无人在动、还没走完。退回任务记在执行者名下，上面四个队列都看不到它——
+	// 11-04 r98 主编退回等期号后，定时推进每轮都只看到旧的失败任务，整期停了 3 小时。
+	stalls, err := q.ListRunStalls(ctx)
+	if err != nil {
+		s.renderErr(c, err)
+		return
+	}
+	stalledRuns := make([]gin.H, 0)
+	for _, st := range stalls {
+		if w, ok := wfOf(st.Run.ID); !ok || w.HubRoleCode != role.Code {
+			continue
+		}
+		pending, err := stallPending(ctx, q, st.Run.ID)
+		if err != nil {
+			s.renderErr(c, err)
+			return
+		}
+		stalledRuns = append(stalledRuns, gin.H{
+			"run_id": st.Run.ID, "subject": st.Run.Subject, "quiet_minutes": st.QuietMinutes,
+			"reminders": st.Reminders, "pending": pending,
+		})
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"dispatch_queue": dispatchQueue,
 		"review_queue":   reviewQueue,
 		"failed_queue":   failedQueue,
 		"my_tasks":       myTasks,
+		"stalled_runs":   stalledRuns,
 	})
+}
+
+// stallPending 停滞 run 的卡点：就绪 / 失败 / 需返工的任务，各附原因（退回的方向与位置、失败原因）；
+// 都没有才列阻塞的（例如合流在等条目、等中枢 close）。阻塞的通常只是卡点的下游，一并列出只会淹没卡点。
+func stallPending(ctx context.Context, q *sqlite.Queries, runID int64) ([]gin.H, error) {
+	tasks, err := q.ListRunPendingTasks(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	actionable := make([]domain.Task, 0, len(tasks))
+	for _, t := range tasks {
+		if t.Status != domain.TaskBlocked {
+			actionable = append(actionable, t)
+		}
+	}
+	if len(actionable) > 0 {
+		tasks = actionable
+	}
+	out := make([]gin.H, 0, len(tasks))
+	for _, t := range tasks {
+		h := gin.H{"task_id": t.ID, "stage_name": t.StageName, "item_key": t.ItemKey,
+			"status": t.Status, "role_code": t.RoleCode}
+		switch t.Status {
+		case domain.TaskFailed:
+			h["reason"] = t.FailReason
+		case domain.TaskReturned:
+			dir, loc, err := q.LatestReturn(ctx, t.ID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+			h["return_direction"], h["return_location"] = dir, loc
+		}
+		out = append(out, h)
+	}
+	return out, nil
 }
 
 type dispatchReq struct {

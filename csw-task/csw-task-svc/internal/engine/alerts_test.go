@@ -136,8 +136,9 @@ func TestStallIgnoresOldHistory(t *testing.T) {
 }
 
 // TestRunStalledAlert 整期停滞：run 还 active 但没有任何已派工/进行中的任务、仍有没走完的阶段，
-// 超过阈值要提醒中枢一次且只一次；有新动作后清掉标记，下次停滞还能再提醒。
+// 超过阈值要提醒中枢；同一次停滞按退避重复提醒（30 / 60 / 120 分钟）、最多 4 次；有新动作后算新的一次停滞。
 // 这是任务级三类告警的补位——中枢报完失败后任务是终态、下游是阻塞，那三类都不触发（r44 实测沉默 47 分钟）。
+// 只提醒一次也不够：11-04 r98 中枢那一轮决定「继续等」之后再没人被叫醒，停了 3 小时。
 func TestRunStalledAlert(t *testing.T) {
 	e, st := setup(t)
 	ctx := context.Background()
@@ -169,12 +170,18 @@ func TestRunStalledAlert(t *testing.T) {
 	if runs, _ := st.Q().ListStalledRuns(ctx); len(runs) != 0 {
 		t.Fatalf("未到阈值不该提醒，got %d", len(runs))
 	}
-
-	// 把最近一次事件拨回到阈值之前。
-	if _, err := st.DB().ExecContext(ctx,
-		`UPDATE events SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-40 minutes') WHERE run_id=?`, runID); err != nil {
-		t.Fatal(err)
+	if stalls, _ := st.Q().ListRunStalls(ctx); len(stalls) != 0 {
+		t.Fatalf("未到阈值也不算停滞，got %d", len(stalls))
 	}
+
+	// 把最近一次事件拨回到阈值之前（拨到 5 小时前，下面按退避拨提醒时刻时，时间线仍是先业务事件、后提醒）。
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := st.DB().ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE events SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-300 minutes') WHERE run_id=?`, runID)
 	runs, err := st.Q().ListStalledRuns(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -183,16 +190,45 @@ func TestRunStalledAlert(t *testing.T) {
 		t.Fatalf("应捞到停滞的 run，got %+v", runs)
 	}
 
+	// notifyAt 把上次提醒拨到 minutesAgo 分钟前再扫一次，返回是否发出。
+	notifyAt := func(minutesAgo int) bool {
+		t.Helper()
+		exec(`UPDATE runs SET stalled_notified_at = strftime('%Y-%m-%dT%H:%M:%SZ','now',?) WHERE id=?`,
+			fmt.Sprintf("-%d minutes", minutesAgo), runID)
+		sent, err := e.NotifyRunStalled(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sent
+	}
+	reminderNo := func() float64 {
+		t.Helper()
+		n, _ := lastOf(t, st, domain.EvtRunStalled).payload["reminder"].(float64)
+		return n
+	}
+
 	sent, err := e.NotifyRunStalled(ctx, runID)
 	if err != nil || !sent {
 		t.Fatalf("首次应提醒：sent=%v err=%v", sent, err)
 	}
-	// 只提醒一次。
+	p := lastOf(t, st, domain.EvtRunStalled).payload
+	if p["reminder"] != float64(1) || p["max_reminders"] != float64(domain.RunStallMaxReminders) {
+		t.Fatalf("首次提醒的序号：%v", p)
+	}
+	if m, _ := p["minutes"].(float64); m < 299 || m > 301 {
+		t.Fatalf("分钟数应是实际静默时长（约 300），got %v", p["minutes"])
+	}
+	// 刚提醒过：不立刻重复。
 	if sent, _ := e.NotifyRunStalled(ctx, runID); sent {
-		t.Fatal("同一次停滞不该重复提醒")
+		t.Fatal("刚提醒过不该马上再提醒")
 	}
 	if runs, _ := st.Q().ListStalledRuns(ctx); len(runs) != 0 {
-		t.Fatal("已提醒过的不该再被捞出")
+		t.Fatal("刚提醒过的不该再被捞出")
+	}
+	// 收件箱看的是「此刻停滞」，不管提醒过没有。
+	stalls, err := st.Q().ListRunStalls(ctx)
+	if err != nil || len(stalls) != 1 || stalls[0].Run.ID != runID || stalls[0].Reminders != 1 {
+		t.Fatalf("收件箱停滞现状：%+v err=%v", stalls, err)
 	}
 
 	// 通知内容要带卡点摘要。
@@ -204,29 +240,44 @@ func TestRunStalledAlert(t *testing.T) {
 		t.Fatalf("卡点摘要不该为空：%q err=%v", summary, err)
 	}
 
-	// 只有各类提醒、没有新的业务事件：还是同一次停滞，不再提醒。
-	if _, err := st.DB().ExecContext(ctx,
-		`UPDATE runs SET stalled_notified_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes') WHERE id=?`, runID); err != nil {
-		t.Fatal(err)
+	// 只有各类提醒、没有新的业务事件：还是同一次停滞，按退避走，不算新的一次。
+	exec(`INSERT INTO events (run_id, type, created_at) VALUES (?, 'review_waiting', strftime('%Y-%m-%dT%H:%M:%SZ','now','-20 minutes'))`, runID)
+	if notifyAt(20) {
+		t.Fatal("提醒类事件不算新动作；第 1 次之后 30 分钟内不重复")
 	}
-	if _, err := st.DB().ExecContext(ctx,
-		`INSERT INTO events (run_id, type, created_at) VALUES (?, 'review_waiting', strftime('%Y-%m-%dT%H:%M:%SZ','now','-20 minutes'))`, runID); err != nil {
-		t.Fatal(err)
+	if !notifyAt(31) || reminderNo() != 2 {
+		t.Fatalf("第 1 次之后过了 30 分钟应发第 2 次，got %v", reminderNo())
 	}
-	if runs, _ := st.Q().ListStalledRuns(ctx); len(runs) != 0 {
-		t.Fatal("提醒类事件不算新动作")
+	if notifyAt(59) {
+		t.Fatal("第 2 次之后 60 分钟内不重复")
 	}
-	// 有了新的业务事件、之后又停了超过阈值：算新的一次停滞，能再提醒。不靠清标记——
+	if !notifyAt(61) || reminderNo() != 3 {
+		t.Fatalf("应发第 3 次，got %v", reminderNo())
+	}
+	if notifyAt(119) {
+		t.Fatal("第 3 次之后 120 分钟内不重复")
+	}
+	if !notifyAt(121) || reminderNo() != 4 {
+		t.Fatalf("应发第 4 次，got %v", reminderNo())
+	}
+	if notifyAt(290) {
+		t.Fatal("同一次停滞最多提醒 4 次")
+	}
+	if stalls, _ := st.Q().ListRunStalls(ctx); len(stalls) != 1 || stalls[0].Reminders != 4 {
+		t.Fatalf("提醒用完了，收件箱照样能看到停滞：%+v", stalls)
+	}
+
+	// 有了新的业务事件、之后又停了超过阈值：算新的一次停滞，从第 1 次重新数。不靠清标记——
 	// 原先的 ClearRunStallNotified 从没被调用，r56 在 05:30 报过一次后再也不报（09-28）。
-	if _, err := st.DB().ExecContext(ctx,
-		`INSERT INTO events (run_id, type, created_at) VALUES (?, 'task_reopened', strftime('%Y-%m-%dT%H:%M:%SZ','now','-20 minutes'))`, runID); err != nil {
-		t.Fatal(err)
-	}
+	// 时间线：前 4 次提醒在 30 分钟前，20 分钟前有人动过，之后又没人动。
+	exec(`UPDATE events SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes') WHERE run_id=? AND type='run_stalled'`, runID)
+	exec(`UPDATE runs SET stalled_notified_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes') WHERE id=?`, runID)
+	exec(`INSERT INTO events (run_id, type, created_at) VALUES (?, 'task_reopened', strftime('%Y-%m-%dT%H:%M:%SZ','now','-20 minutes'))`, runID)
 	if runs, _ := st.Q().ListStalledRuns(ctx); len(runs) != 1 {
 		t.Fatal("新动作之后再停滞应能再次捞到")
 	}
-	if sent, err := e.NotifyRunStalled(ctx, runID); err != nil || !sent {
-		t.Fatalf("第二次停滞应提醒：sent=%v err=%v", sent, err)
+	if sent, err := e.NotifyRunStalled(ctx, runID); err != nil || !sent || reminderNo() != 1 {
+		t.Fatalf("新的一次停滞从第 1 次数起：sent=%v err=%v n=%v", sent, err, reminderNo())
 	}
 }
 
