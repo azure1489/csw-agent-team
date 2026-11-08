@@ -406,7 +406,11 @@ mod tests {
     #[test]
     fn 站内相对路径的图也取() {
         let html = r#"<img src="/item_img/l/UK-4088_2.jpg"><img src="../img/a.png?x=1"><meta name="description" content="UK-4088 ランタン">"#;
-        let v = page_images("https://www.captainstag.net/products/UK-4088.html", html, None);
+        let v = page_images(
+            "https://www.captainstag.net/products/UK-4088.html",
+            html,
+            None,
+        );
         assert_eq!(
             v,
             vec![

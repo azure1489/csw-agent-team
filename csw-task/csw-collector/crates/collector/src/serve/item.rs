@@ -244,12 +244,20 @@ pub async fn probe_official(
         let d = s.desc.as_ref();
         println!(
             "{} 序 {:>3} {} | {:?} 可作配图={} | {}",
-            if picked.contains(&s.ordinal) { "★" } else { " " },
+            if picked.contains(&s.ordinal) {
+                "★"
+            } else {
+                " "
+            },
             s.ordinal,
-            s.external.as_ref().map(|x| x.original_url.as_str()).unwrap_or("原帖"),
+            s.external
+                .as_ref()
+                .map(|x| x.original_url.as_str())
+                .unwrap_or("原帖"),
             d.map(|d| d.kind),
             d.is_some_and(|d| d.usable_as_figure),
-            d.map(|d| d.content.chars().take(80).collect::<String>()).unwrap_or_default()
+            d.map(|d| d.content.chars().take(80).collect::<String>())
+                .unwrap_or_default()
         );
     }
     for g in &item.gaps {

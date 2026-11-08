@@ -224,7 +224,9 @@ pub async fn supplement(
     for batch in refs.chunks(recognize::MAX_IMAGES_PER_CALL) {
         match recognize::recognize_batch(&svc.model, post_text, batch).await {
             Ok(mut d) => descs.append(&mut d),
-            Err(e) => rep.notes.push(format!("{} 张官网图识别失败：{e:#}", batch.len())),
+            Err(e) => rep
+                .notes
+                .push(format!("{} 张官网图识别失败：{e:#}", batch.len())),
         }
     }
     for mut s in kept {
@@ -257,7 +259,10 @@ fn known_pages(conn: &Connection, item_key: &str, note: &str) -> (Vec<String>, S
         .collect();
     if !from_deep.is_empty() {
         let mut seen = HashSet::new();
-        let v = from_deep.into_iter().filter(|u| seen.insert(u.clone())).collect();
+        let v = from_deep
+            .into_iter()
+            .filter(|u| seen.insert(u.clone()))
+            .collect();
         return (v, "01 深核依据".into());
     }
     (Vec::new(), String::new())
@@ -317,7 +322,10 @@ pub fn is_page(u: &str) -> bool {
         "aworld.ltd",
         "campsomewhere.com",
     ];
-    !host.is_empty() && !SKIP.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    !host.is_empty()
+        && !SKIP
+            .iter()
+            .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 /// 按地址就能排掉的：按钮、横幅、图标、logo、社交分享图。按文件名分词比，
@@ -328,9 +336,11 @@ pub fn is_junk(u: &str) -> bool {
     const WORDS: [&str; 10] = [
         "btn", "bnr", "banner", "logo", "icon", "ogp", "favicon", "sprite", "badge", "arrow",
     ];
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| WORDS.iter().any(|w| t == *w || (t.starts_with(w) && t.len() <= w.len() + 2)))
-        || lower.contains("/share/images/")
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
+        WORDS
+            .iter()
+            .any(|w| t == *w || (t.starts_with(w) && t.len() <= w.len() + 2))
+    }) || lower.contains("/share/images/")
         || lower.contains("/item_img/s/")
         || name.ends_with(".svg")
         || name.ends_with(".gif")
@@ -338,10 +348,12 @@ pub fn is_junk(u: &str) -> bool {
 
 fn same_site(page: &str, img: &str) -> bool {
     let site = |u: &str| {
-        url::Url::parse(u).ok().and_then(|x| x.host_str().map(|h| {
-            let parts: Vec<&str> = h.split('.').collect();
-            parts[parts.len().saturating_sub(2)..].join(".")
-        }))
+        url::Url::parse(u).ok().and_then(|x| {
+            x.host_str().map(|h| {
+                let parts: Vec<&str> = h.split('.').collect();
+                parts[parts.len().saturating_sub(2)..].join(".")
+            })
+        })
     };
     match (site(page), site(img)) {
         (Some(a), Some(b)) => a == b || b.ends_with("shopify.com") || b.ends_with("shopifycdn.net"),
@@ -401,7 +413,10 @@ async fn search(cfg: &Config, item: &ItemShots, post_text: &str) -> Result<Found
         cwd: cfg.blob_dir(),
         model: cfg.codex.model.clone(),
         turn_budget: std::time::Duration::from_secs(cfg.official.search_budget_secs.max(60)),
-        env_passthrough: DEFAULT_ENV_PASSTHROUGH.iter().map(|s| s.to_string()).collect(),
+        env_passthrough: DEFAULT_ENV_PASSTHROUGH
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     })
     .await
     .context("codex 没拉起来")?;
@@ -434,13 +449,13 @@ async fn search_turn(codex: &Codex, item: &ItemShots, post_text: &str) -> Result
     let out = codex
         .run_turn_with_schema(&thread, &[Input::Text(user)], Some(&found_schema()))
         .await?;
-    anyhow::ensure!(
-        out.ok(),
-        "codex 回合没完成：{} {}",
-        out.status,
-        out.error
-    );
-    parse_found(&out.text).with_context(|| format!("codex 回复解析不了：{}", out.text.chars().take(200).collect::<String>()))
+    anyhow::ensure!(out.ok(), "codex 回合没完成：{} {}", out.status, out.error);
+    parse_found(&out.text).with_context(|| {
+        format!(
+            "codex 回复解析不了：{}",
+            out.text.chars().take(200).collect::<String>()
+        )
+    })
 }
 
 /// 回复里可能先有一句话再给 JSON：整段试，不行取最后一个行首 `{` 起的那段
@@ -475,7 +490,9 @@ mod tests {
     fn 社交平台和自家存储不当官网页() {
         assert!(is_page("https://www.captainstag.net/products/UK-4088.html"));
         assert!(!is_page("https://www.instagram.com/p/De6gWvQl94Y/"));
-        assert!(!is_page("https://cws-file.oss-cn-guangzhou.aliyuncs.com/a.zip"));
+        assert!(!is_page(
+            "https://cws-file.oss-cn-guangzhou.aliyuncs.com/a.zip"
+        ));
         assert!(!is_page("https://tasks.aworld.ltd/api/v1/tasks/1"));
         assert!(!is_page("ftp://example.com/x"));
     }
@@ -489,12 +506,22 @@ mod tests {
 
     #[test]
     fn 按钮横幅小图排掉() {
-        assert!(is_junk("https://www.captainstag.net/share/images/btn_cart.png"));
-        assert!(is_junk("https://www.captainstag.net/page_images/l_bnr_store.png"));
-        assert!(is_junk("https://www.captainstag.net/item_img/s/UK-4088_2.jpg"));
+        assert!(is_junk(
+            "https://www.captainstag.net/share/images/btn_cart.png"
+        ));
+        assert!(is_junk(
+            "https://www.captainstag.net/page_images/l_bnr_store.png"
+        ));
+        assert!(is_junk(
+            "https://www.captainstag.net/item_img/s/UK-4088_2.jpg"
+        ));
         assert!(is_junk("https://x.jp/assets/logo_w.png"));
-        assert!(!is_junk("https://www.captainstag.net/item_img/l/UK-4088_2.jpg"));
-        assert!(!is_junk("https://cdn.shopify.com/s/files/1/0/products/KA2628_1.jpg"));
+        assert!(!is_junk(
+            "https://www.captainstag.net/item_img/l/UK-4088_2.jpg"
+        ));
+        assert!(!is_junk(
+            "https://cdn.shopify.com/s/files/1/0/products/KA2628_1.jpg"
+        ));
         assert!(!is_junk("https://x.jp/img/silicone_cup_main.jpg"));
     }
 
@@ -524,15 +551,42 @@ mod live {
     #[tokio::test]
     #[ignore]
     async fn 鹿牌官网实取() {
-        let http = csw_collector_harvest::netguard::guarded_client(std::time::Duration::from_secs(60), true).unwrap();
+        let http = csw_collector_harvest::netguard::guarded_client(
+            std::time::Duration::from_secs(60),
+            true,
+        )
+        .unwrap();
         let page = "https://www.captainstag.net/products/UK-4088.html";
-        let urls: Vec<String> = page_image_urls(&http, page).await.unwrap().into_iter().filter(|u| !is_junk(u)).collect();
-        let post = slots::fetch(&http, "https://cws-file.oss-cn-guangzhou.aliyuncs.com/upload/2026/10/26/FnBqE7ma.jpg", 20 << 20).await.unwrap();
-        let (pp, plo) = (hires_match::prints(&post).unwrap(), hires_match::lo_print(&post).unwrap());
+        let urls: Vec<String> = page_image_urls(&http, page)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|u| !is_junk(u))
+            .collect();
+        let post = slots::fetch(
+            &http,
+            "https://cws-file.oss-cn-guangzhou.aliyuncs.com/upload/2026/10/26/FnBqE7ma.jpg",
+            20 << 20,
+        )
+        .await
+        .unwrap();
+        let (pp, plo) = (
+            hires_match::prints(&post).unwrap(),
+            hires_match::lo_print(&post).unwrap(),
+        );
         for u in urls.iter().take(12) {
-            let b = match slots::fetch(&http, u, 20 << 20).await { Ok(b) => b, Err(e) => { println!("{u} 下载失败 {e:#}"); continue; } };
+            let b = match slots::fetch(&http, u, 20 << 20).await {
+                Ok(b) => b,
+                Err(e) => {
+                    println!("{u} 下载失败 {e:#}");
+                    continue;
+                }
+            };
             let d = hires_match::dimensions(&b);
-            let (p, lo) = (hires_match::prints(&b).unwrap(), hires_match::lo_print(&b).unwrap());
+            let (p, lo) = (
+                hires_match::prints(&b).unwrap(),
+                hires_match::lo_print(&b).unwrap(),
+            );
             let dup = hires_match::compare(&pp, lo).ok() || hires_match::compare(&p, plo).ok();
             println!("{u} {d:?} 与原帖同画面={dup}");
         }

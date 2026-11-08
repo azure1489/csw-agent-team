@@ -242,7 +242,11 @@ pub fn material_body(item: &ItemShots, picked: &[&Shot]) -> String {
                 let _ = writeln!(
                     s,
                     "- 原图（{}，原帖里没有）：{}（{}×{}，{} B，sha256 {}；页面 {}）",
-                    if x.origin.is_empty() { "04 指定" } else { x.origin.as_str() },
+                    if x.origin.is_empty() {
+                        "04 指定"
+                    } else {
+                        x.origin.as_str()
+                    },
                     x.original_url,
                     x.width,
                     x.height,
@@ -607,7 +611,7 @@ mod tests {
     #[test]
     fn 官网补采只补空位并标来源() {
         let post = shot(0, Some(desc(ImageKind::Scene, true)));
-        let mut off = |n: u16| {
+        let off = |n: u16| {
             let mut s = shot(800 + n, Some(desc(ImageKind::Product, true)));
             s.external = Some(ExternalShot {
                 page_url: "https://www.captainstag.net/products/UK-4088.html".into(),
@@ -624,7 +628,10 @@ mod tests {
         };
         let it = item(vec![off(2), post, off(4)]);
         let picked = pick_figures(&it.shots, FIGURE_SLOTS);
-        assert_eq!(picked.iter().map(|s| s.ordinal).collect::<Vec<_>>(), vec![0, 802, 804]);
+        assert_eq!(
+            picked.iter().map(|s| s.ordinal).collect::<Vec<_>>(),
+            vec![0, 802, 804]
+        );
         let body = material_body(&it, &picked);
         assert!(body.contains("- 原图（品牌官网补采，原帖里没有）：https://www.captainstag.net/item_img/l/UK-4088_2.jpg"));
     }
