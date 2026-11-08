@@ -65,7 +65,7 @@ die() { printf '\n\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 log "1/6 本机构建（cargo zigbuild + 前端 dist）"
 # 编译不拿管道收尾巴：管道的退出码是最后一节的，编译失败会被报成成功（踩过）
 (cd "$SVC" && make build-linux) > "$STAGE/build.log" 2>&1 || { tail -30 "$STAGE/build.log"; die "构建失败，完整日志 $STAGE/build.log"; }
-BIN="$SVC/target/x86_64-unknown-linux-gnu/release/csw-collector"
+BIN="${CARGO_TARGET_DIR:-$SVC/target}/x86_64-unknown-linux-gnu/release/csw-collector"
 [ -f "$BIN" ] || die "没找到二进制 $BIN"
 printf '   二进制 %s\n' "$(ls -lh "$BIN" | awk '{print $5}')"
 (cd "$WEB" && pnpm build) > "$STAGE/web.log" 2>&1 || { tail -30 "$STAGE/web.log"; die "前端构建失败，完整日志 $STAGE/web.log"; }
@@ -94,7 +94,9 @@ fi
 log "3/6 上传"
 "${SSH[@]}" 'mkdir -p /opt/csw-collector/{bin,data,upload,codex,csw-mcp}'
 scp_ "$BIN" "$HOST":/opt/csw-collector/upload/csw-collector
-tar -C "$WEB/dist" -cf - . | "${SSH[@]}" 'mkdir -p /opt/docker/nginx/html/csw-collector-web && tar -xf - -C /opt/docker/nginx/html/csw-collector-web'
+# 权限解包后统一重设：仓库在 exFAT 盘上时 dist 全是 700，tar 原样带过去（连站点根目录一起），
+# nginx 读不了就 500（11-09 踩过）。COPYFILE_DISABLE 免得把 macOS 的 ._* 元数据文件也打进去
+COPYFILE_DISABLE=1 tar -C "$WEB/dist" -cf - . | "${SSH[@]}" 'D=/opt/docker/nginx/html/csw-collector-web; mkdir -p "$D" && tar -xf - --no-same-owner -C "$D" && find "$D" -type d -exec chmod 755 {} + && find "$D" -type f -exec chmod 644 {} +'
 
 # 样例数据：**只有显式加 `--seed` 才传**（且只在 `--preview` 下）。
 #

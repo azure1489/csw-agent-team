@@ -26,9 +26,11 @@ build:
 	cargo build --workspace
 
 ## 交叉编译出生产二进制（阶段 0.2 的验证对象）
+## 仓库在 FSKit 挂的 exFAT 盘上时，zig cc 并行写出的 .o 会变成全零、链接失败：
+## 把 CARGO_TARGET_DIR 指到 APFS 上（例如挂一个 APFS 稀疏映像），见接续记录 §46
 build-linux:
 	cargo zigbuild --release --target $(TARGET_LINUX) -p $(BIN)
-	@ls -lh target/x86_64-unknown-linux-gnu/release/$(BIN)
+	@ls -lh $${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release/$(BIN)
 
 clean:
 	cargo clean
