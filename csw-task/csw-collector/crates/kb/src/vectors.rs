@@ -24,6 +24,16 @@
 //! 会毫无道理地劣化，而且**不会报错**——这是最难发现的一类故障。所以库目录下
 //! 钉一个 `EMBED_MODEL` 文件，[`VectorStore::open`] 每次开库都核对，对不上就拒绝
 //! 打开并明说要重建。
+//!
+//! ## 每次读都跟到最新版本
+//!
+//! 同一个目录可能同时开着好几份 [`VectorStore`]：`serve` 里工作台一份（写与夜间整理），
+//! 远程 MCP 一份（只读），本机 stdio MCP 又是另一个进程。LanceDB 默认**不**检查别的
+//! 句柄写出的新版本，读方会一直停在开库时那一版——既看不到之后入库的行，而且
+//! [`VectorStore::optimize`] 七天后清旧版本时把那一版的数据文件删掉，读方就报
+//! `.lance` 文件找不到（2026-11-08 远程 `kb_magazine_search` 全挂）。
+//! 所以开库时把读一致性设成 0：每次读先看一眼最新版本。本地盘上这一步是列一下
+//! `_versions`，比一次暴力扫描便宜得多。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -129,7 +139,9 @@ impl VectorStore {
         check_model_stamp(dir, model)?;
 
         let uri = dir.to_string_lossy().into_owned();
+        // 读一致性 0 = 每次读都跟到最新版本，见模块文档「每次读都跟到最新版本」
         let db = lancedb::connect(&uri)
+            .read_consistency_interval(std::time::Duration::ZERO)
             .execute()
             .await
             .with_context(|| format!("连接向量库 {uri}"))?;
@@ -731,6 +743,65 @@ mod tests {
             ..Default::default()
         };
         assert!(s.search_docs(&v(1), &f, 10).await.unwrap().is_empty());
+    }
+
+    /// 2026-11-08 生产事故：`serve` 进程里远程 MCP 自己开了一份库（只读），
+    /// 写与夜间整理走工作台那份。读的那份停在开库时的版本上，既看不到之后写进来的行，
+    /// 七天后整理把那个版本的数据文件清掉，`kb_magazine_search` 就报 `.lance` 文件找不到。
+    /// 读的一方要每次读都跟到最新版本。
+    #[tokio::test]
+    async fn 另一份句柄写入并清旧版本后读方跟得上() {
+        use lancedb::table::optimize::Duration as Keep;
+
+        let dir = tempdir::TempDir::new("vec").unwrap();
+        let writer = store(dir.path()).await;
+        writer
+            .put_docs(&[doc("kb:example:1", "example", "p1", "山と道", 1)])
+            .await
+            .unwrap();
+
+        // 读方此时开库并查一次：版本钉在这里
+        let reader = store(dir.path()).await;
+        assert_eq!(
+            reader
+                .search_docs(&v(1), &DocFilter::default(), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 写方继续写、合并碎文件，并把旧版本连数据文件一起清掉
+        // （生产是保留 7 天，这里直接清到 0，模拟七天后）
+        writer
+            .put_docs(&[doc("kb:example:2", "example", "p2", "and wander", 2)])
+            .await
+            .unwrap();
+        writer
+            .docs
+            .optimize(OptimizeAction::Compact {
+                options: Default::default(),
+                remap_options: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .docs
+            .optimize(OptimizeAction::Prune {
+                older_than: Some(Keep::zero()),
+                delete_unverified: Some(true),
+                error_if_tagged_old_versions: None,
+            })
+            .await
+            .unwrap();
+
+        let hits = reader
+            .search_docs(&v(2), &DocFilter::default(), 10)
+            .await
+            .map_err(|e| format!("{e:#}"))
+            .expect("读方不该还在读已被清掉的旧版本");
+        assert_eq!(hits.len(), 2, "读方要看得到写方后写进来的行");
+        assert_eq!(hits[0].key, "kb:example:2");
     }
 
     #[tokio::test]
