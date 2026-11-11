@@ -632,9 +632,9 @@ mod tests {
         let out = dir.path().join("mon.zip");
         let built = crate::pack::build("mon", &entries, &out).unwrap();
 
-        // 上限 48 MiB。纯台账应当只占其中很小一块——剩下的留给图
+        // 打包目标 48 MiB。纯台账应当只占其中很小一块——剩下的留给图
         assert!(
-            built.bytes < crate::pack::MAX_ZIP_BYTES / 10,
+            built.bytes < crate::pack::TARGET_ZIP_BYTES / 10,
             "光台账就占了 {} 字节，图还没进来",
             built.bytes
         );

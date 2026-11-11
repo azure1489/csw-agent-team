@@ -1109,9 +1109,10 @@ pub fn build_deliverable(
     // → 包内文件」）。逐张对包内实际字节算，来源字段取本地 media 表；取图失败的也逐条写出
     // 原文件按预算随包（10-23 r86：上游恢复后来源库改存原尺寸大图，单张约 1MB、最大 4.7MB，
     // 601 张原文件把包撑到 446MB，超过 48MB 上限，工作台整轮重跑了 9 个小时）。
-    // 选题单卡片的帖子优先；放不下的不进包，清单里照样有地址、字节、SHA-256
+    // 选题单卡片的帖子优先；放不下的不进包，清单里照样有地址、字节、SHA-256。
+    // 预算按打包目标算，不按兜底上限算：兜底调大是为了不再整期作废，不是为了把包做大
     let used: u64 = entries.iter().map(|e| e.bytes.len() as u64).sum();
-    let budget = (pack::MAX_ZIP_BYTES * 85 / 100).saturating_sub(used);
+    let budget = (pack::TARGET_ZIP_BYTES * 85 / 100).saturating_sub(used);
     let attach = upload.map(|upload| Attach {
         dir: cfg.data_dir.join("deliverables"),
         prefix: format!(
@@ -1881,8 +1882,9 @@ pub struct ImagesManifest {
     pub attachments: Vec<AttachOut>,
 }
 
-/// 单个附件包上限：与主包同一个上限，留 4MB 给 zip 目录
-const ATTACH_MAX_BYTES: u64 = pack::MAX_ZIP_BYTES - 4 * 1024 * 1024;
+/// 单个附件包凑到多大就换下一个：按打包目标算，留 4MB 给 zip 目录。
+/// 同一条目不拆包，所以单条原文件比这还大时那一包会超出它，只要不过兜底上限就照常交
+const ATTACH_MAX_BYTES: u64 = pack::TARGET_ZIP_BYTES - 4 * 1024 * 1024;
 
 /// 附件包打好后传上去。同名同 SHA 传过就用记下的链接，不重传——
 /// 返工重导很常见（r94 v1→v2 隔了 4 分钟），每次重传几百 MB 要好几分钟

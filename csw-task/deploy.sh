@@ -158,7 +158,7 @@ server {
     ssl_prefer_server_ciphers on;
 
     # 一步式 submit 的 zip 上传，与服务端 64MiB 上限对齐留余量
-    client_max_body_size    128m;
+    client_max_body_size    300m;   # 引擎上传上限 256 MiB + multipart 余量
     client_body_buffer_size 1024k;
     proxy_connect_timeout   30s;
     proxy_send_timeout      300s;

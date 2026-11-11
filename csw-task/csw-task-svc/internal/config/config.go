@@ -80,7 +80,7 @@ func Load() Config {
 		DBPath:         env("CSW_DB_PATH", filepath.Join(dataDir, "csw-task.db")),
 		BlobDir:        env("CSW_BLOB_DIR", filepath.Join(dataDir, "blobs")),
 		BaseURL:        strings.TrimRight(env("CSW_BASE_URL", "http://localhost:8080"), "/"),
-		MaxUploadBytes: envInt64("CSW_MAX_UPLOAD_BYTES", 64<<20), // 64 MiB
+		MaxUploadBytes: envInt64("CSW_MAX_UPLOAD_BYTES", 256<<20), // 256 MiB：不能比工作台的打包兜底（200 MiB）小
 		AccessTTL:      envDuration("CSW_JWT_ACCESS_TTL", 15*time.Minute),
 		RefreshTTL:     envDuration("CSW_JWT_REFRESH_TTL", 7*24*time.Hour),
 		CORSOrigins:    parseCSV(env("CSW_ADMIN_CORS_ORIGIN", "http://localhost:5173")),

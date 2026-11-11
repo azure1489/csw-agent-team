@@ -5,7 +5,7 @@
 # CSW_DB_PATH               sqlite 文件路径                  默认 $CSW_DATA_DIR/csw-task.db
 # CSW_BLOB_DIR              托管文件根目录                   默认 $CSW_DATA_DIR/blobs
 # CSW_BASE_URL              拼 download_url 用               默认 http://localhost:8080
-# CSW_MAX_UPLOAD_BYTES      上传大小上限（字节）             默认 67108864（64MiB）
+# CSW_MAX_UPLOAD_BYTES      上传大小上限（字节）             默认 268435456（256MiB）
 # CSW_ALLOWED_CONTENT_TYPES content-type 白名单（逗号分隔）  默认 application/zip,application/x-zip-compressed,application/octet-stream
 #
 # ── 管理后台 cmd/adminsrv（JWT + CORS）──

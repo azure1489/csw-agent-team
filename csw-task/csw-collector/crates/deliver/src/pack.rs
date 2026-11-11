@@ -26,8 +26,15 @@ use sha2::Digest;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
-/// zip 上限。引擎是 64 MiB，留出余量。
-pub const MAX_ZIP_BYTES: u64 = 48 * 1024 * 1024;
+/// zip 硬上限：超过就报错、不发出去。只是兜底，不决定包打多大。
+/// **引擎 `CSW_MAX_UPLOAD_BYTES` 与生产 nginx 的 `client_max_body_size` 都不能比它小**，
+/// 否则工作台放行的包会在上传时被拒（11-11 r105：主包 51.8MB 撞上当时的 48 MiB 上限，整期作废；
+/// 当时引擎是 64 MiB）。
+pub const MAX_ZIP_BYTES: u64 = 200 * 1024 * 1024;
+
+/// 打包的目标大小：主包给来源库原文件留多少、每个原图附件包凑多大，都按它算。
+/// 与硬上限分开——调大兜底不该让每天的包跟着变大，主编要下载、逐档核的就是这些包。
+pub const TARGET_ZIP_BYTES: u64 = 48 * 1024 * 1024;
 
 /// 固定的压缩级别。**不要用 None（「默认」）**——默认值会随 flate2 版本变，
 /// 那会让同一份内容在升级依赖之后打出不同的哈希。
@@ -73,6 +80,10 @@ impl Built {
 
 /// 打包。`root` 是 zip 里那个唯一的顶层目录名（与 zip 文件同名）。
 pub fn build(root: &str, entries: &[Entry], out: &Path) -> Result<Built> {
+    build_capped(root, entries, out, MAX_ZIP_BYTES)
+}
+
+fn build_capped(root: &str, entries: &[Entry], out: &Path, cap: u64) -> Result<Built> {
     anyhow::ensure!(!root.trim().is_empty(), "交付物根目录名不能空");
     for e in entries {
         anyhow::ensure!(!e.path.starts_with('/'), "{} 不能是绝对路径", e.path);
@@ -117,10 +128,7 @@ pub fn build(root: &str, entries: &[Entry], out: &Path) -> Result<Built> {
     }
 
     let size = buf.len() as u64;
-    anyhow::ensure!(
-        size <= MAX_ZIP_BYTES,
-        "交付物 {size} 字节，超过上限 {MAX_ZIP_BYTES}",
-    );
+    anyhow::ensure!(size <= cap, "交付物 {size} 字节，超过上限 {cap}");
     let sha = hex(&sha2::Sha256::digest(&buf));
     std::fs::write(out, &buf).with_context(|| format!("落盘 {}", out.display()))?;
     Ok(Built {
@@ -250,17 +258,25 @@ mod tests {
     #[test]
     fn 超过上限要报错而不是发出去() {
         let dir = tempdir::TempDir::new("pack").unwrap();
-        // 不可压缩的随机字节，且用 Stored
-        let big: Vec<u8> = (0..MAX_ZIP_BYTES + 1024)
+        // 不可压缩的随机字节，且用 Stored。上限按小的试，不必真造 200MB
+        let cap: u64 = 1024 * 1024;
+        let big: Vec<u8> = (0..cap + 1024)
             .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
             .collect();
-        let r = build(
+        let r = build_capped(
             "r",
             &[Entry::binary("big.jpg", big)],
             &dir.path().join("x.zip"),
+            cap,
         );
         assert!(r.unwrap_err().to_string().contains("超过上限"));
         assert!(!dir.path().join("x.zip").exists(), "超限就不该落盘");
+    }
+
+    #[test]
+    fn 兜底上限不小于打包目标() {
+        // 目标是按它凑包的大小，兜底是报错线；兜底比目标还小，按目标凑出的包就发不出去
+        const { assert!(MAX_ZIP_BYTES >= TARGET_ZIP_BYTES) };
     }
 
     #[test]

@@ -780,8 +780,9 @@ async fn drive(
         let why = format!("{e:#}");
         tracing::error!(任务 = t.task.id, 原因 = %why, "这一轮没跑起来");
         // 打包超限重跑也一样超限：报失败让主编和维护方知道，不悄悄整轮重跑
-        //（10-23 r86：446MB 的包连续失败 9 个小时，引擎里只看到心跳）
-        if why.contains("超过上限") {
+        //（10-23 r86：446MB 的包连续失败 9 个小时，引擎里只看到心跳）。
+        // 引擎或 nginx 嫌包大（上限配得比工作台小）也一样，重跑不会变小
+        if is_oversize(&why) {
             let reason = format!(
                 "工作台打包失败：{why}。重跑结果相同，需维护方处理（检查来源库图片尺寸与随包原文件预算），不必重派"
             );
@@ -1750,8 +1751,28 @@ fn export_sources(
     out
 }
 
+/// 这一轮失败是不是因为包太大：工作台自己打包超限，或上传时引擎（`too_large`）/ nginx（413）拒收。
+/// 这几种重跑都一样，要报失败，不能整轮重跑。
+fn is_oversize(why: &str) -> bool {
+    why.contains("超过上限") || why.contains("too_large") || why.contains("引擎返回 413")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 包太大的三种报法都认() {
+        use super::is_oversize;
+        assert!(is_oversize("交付物 51779447 字节，超过上限 50331648"));
+        assert!(is_oversize(
+            "提交：引擎返回 400 too_large：文件超过大小上限"
+        ));
+        assert!(is_oversize(
+            "引擎返回 413 ：<html><head><title>413 Request Entity Too Large</title>"
+        ));
+        assert!(!is_oversize("引擎返回 409 conflict：任务状态不对"));
+        assert!(!is_oversize("网络或解析失败：connection reset"));
+    }
+
     #[test]
     fn 窗口止点没到不开工() {
         let now: jiff::Timestamp = "2026-10-08T19:08:31Z".parse().unwrap(); // 北京 03:08

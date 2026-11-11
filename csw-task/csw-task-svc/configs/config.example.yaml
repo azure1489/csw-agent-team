@@ -16,7 +16,7 @@ blob_dir: ""                        # CSW_BLOB_DIR             托管文件根�
 server:
   addr: ":8080"                     # CSW_ADDR
   base_url: http://localhost:8080   # CSW_BASE_URL             拼 download_url 用
-  max_upload_bytes: 67108864        # CSW_MAX_UPLOAD_BYTES     默认 64 MiB
+  max_upload_bytes: 268435456       # CSW_MAX_UPLOAD_BYTES     默认 256 MiB
   allowed_content_types:            # CSW_ALLOWED_CONTENT_TYPES（逗号分隔）
     - application/zip
     - application/x-zip-compressed
