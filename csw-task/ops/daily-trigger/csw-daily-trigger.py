@@ -11,7 +11,9 @@
 
 环境变量：CSW_TASK_BASE_URL（缺省 http://127.0.0.1:8080）、CSW_SCHEDULER_TOKEN、CSW_EDITOR_TOKEN；
 告警用 CSW_LARK_APP_ID / CSW_LARK_APP_SECRET、CSW_DB_PATH。
-用法：csw-daily-trigger [--date YYYY-MM-DD] [--dry-run] [--alert-check]
+- 当天那期作废后要补做：加 --redo N（第 N 次重做），换触发幂等键 trigger-daily_news-<日期>-redoN 开出新的一期；
+  窗口、目标、授权、取消小红书与定时触发完全相同（2026-11-11 r105 打包超限作废后补做）。
+用法：csw-daily-trigger [--date YYYY-MM-DD] [--redo N] [--dry-run] [--alert-check]
 兼容 Python 3.6（生产服务器）。
 """
 import argparse
@@ -35,12 +37,12 @@ def parse_date(s):
     return dt.datetime.strptime(s, "%Y-%m-%d").date()  # date.fromisoformat 要 3.7+
 
 
-def build(d):
+def build(d, redo=0):
     start = d - dt.timedelta(days=1)
     hh = "T%02d:00+08:00" % WINDOW_HOUR
     return {
         "subject": d.isoformat(),
-        "title": "资讯日更 " + d.isoformat(),
+        "title": "资讯日更 " + d.isoformat() + ("（重做%d）" % redo if redo else ""),
         "inputs": {
             "约定版本": "v1.0",
             "窗口": {"起": start.isoformat() + hh, "止": d.isoformat() + hh},
@@ -116,6 +118,8 @@ def alert(text):
 def main():
     ap = argparse.ArgumentParser(description="为当天触发 daily_news（每天 06:00，窗口过去 24 小时）")
     ap.add_argument("--date", help="日更日期 YYYY-MM-DD，缺省为北京时间今天")
+    ap.add_argument("--redo", type=int, default=0, metavar="N",
+                    help="当天那期作废后第 N 次重做：换触发幂等键开新的一期（不带时同一天重跑返回同一期）")
     ap.add_argument("--dry-run", action="store_true", help="只打印将要提交的触发内容")
     ap.add_argument("--alert-check", action="store_true", help="只检查告警通道（群、@主编、飞书凭证），不发消息")
     a = ap.parse_args()
@@ -127,8 +131,13 @@ def main():
         print("告警通道可用：群 %s…，%s" % (target[0][:12], "会 @主编" if target[1] else "花名册里没有主编，不会 @") if target else "告警通道不可用：%s" % why)
         return 0 if target else 1
     d = parse_date(a.date) if a.date else dt.datetime.now(CST).date()
-    body = build(d)
+    if a.redo < 0:
+        print("--redo 要是正整数", file=sys.stderr)
+        return 2
+    body = build(d, a.redo)
+    idem = "trigger-daily_news-" + d.isoformat() + ("-redo%d" % a.redo if a.redo else "")
     if a.dry_run:
+        print("Idempotency-Key: " + idem)
         print(json.dumps(body, ensure_ascii=False, indent=2))
         return 0
     base = os.environ.get("CSW_TASK_BASE_URL", "http://127.0.0.1:8080")
@@ -137,7 +146,7 @@ def main():
         print("缺少 CSW_SCHEDULER_TOKEN / CSW_EDITOR_TOKEN", file=sys.stderr)
         return 2
     try:
-        code, r = call(base, sched, "POST", "/workflows/daily_news/runs", body, idem="trigger-daily_news-" + d.isoformat())
+        code, r = call(base, sched, "POST", "/workflows/daily_news/runs", body, idem=idem)
     except Exception as e:  # 引擎不可达等
         code, r = 0, {"error": str(e)}
     if code not in (200, 201):
