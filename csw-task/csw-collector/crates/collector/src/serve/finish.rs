@@ -865,7 +865,7 @@ pub fn build_deliverable(
         }
     }
     if !image_index.is_empty() {
-        body.push_str("\n## 随包图片（按条目，`_N` 是原帖第 N 张）\n\n`images/` 是预览（向图床请求缩放转码后的字节），`source_images/` 是来源库原文件（导出时按原地址原样取回、未重编码；包大小有上限，选题单卡片的优先随包；主包放不下的卡片原文件进独立的原图附件，链接见文末「原图附件」；其余只在清单里列地址、字节与 SHA-256）。每张图两份的地址、像素、字节、SHA-256、转换参数与原帖图序见 `trace/images_manifest.jsonl`；取图失败的也逐条记在那里。\n\n");
+        body.push_str("\n## 随包图片（按条目，`_N` 是原帖第 N 张）\n\n`images/` 是预览（向图床请求缩放转码后的字节），`source_images/` 是来源库原文件（导出时按原地址原样取回、未重编码；包大小有上限，选题单卡片的优先随包；主包放不下的卡片原文件进独立的原图附件，链接见文末「原图附件」；其余只在清单里列地址、字节与 SHA-256）。预览太多、主包放不下时，选题单卡片以外条目的预览进独立的预览附件，在下面该条后注明，链接见文末「预览附件」。每张图两份的地址、像素、字节、SHA-256、转换参数与原帖图序见 `trace/images_manifest.jsonl`；取图失败的也逐条记在那里。\n\n");
         for (k, files) in &image_index {
             body.push_str(&format!("- `{k}`：{}\n", files.join("、")));
         }
@@ -1110,7 +1110,23 @@ pub fn build_deliverable(
     // 原文件按预算随包（10-23 r86：上游恢复后来源库改存原尺寸大图，单张约 1MB、最大 4.7MB，
     // 601 张原文件把包撑到 446MB，超过 48MB 上限，工作台整轮重跑了 9 个小时）。
     // 选题单卡片的帖子优先；放不下的不进包，清单里照样有地址、字节、SHA-256。
-    // 预算按打包目标算，不按兜底上限算：兜底调大是为了不再整期作废，不是为了把包做大
+    // 预算按打包目标算，不按兜底上限算：兜底调大是为了不再整期作废，不是为了把包做大。
+    // 预览与台账本身就超过目标时，先把非卡片条目的预览挪进预览附件，剩下的空间再给原文件
+    //（11-11 r105：171 帖 935 张图，光预览与台账就 51.8MB，原先只有原文件受预算约束，整期作废）
+    let preview_attach = upload.map(|upload| Attach {
+        dir: cfg.data_dir.join("deliverables"),
+        prefix: format!(
+            "情报逐条_情报收集员_r{}_预览附件",
+            round.run_id.unwrap_or(0)
+        ),
+        upload,
+    });
+    let spill = spill_previews(
+        &mut entries,
+        &card_keys,
+        pack::TARGET_ZIP_BYTES * 85 / 100,
+        preview_attach.as_ref(),
+    );
     let used: u64 = entries.iter().map(|e| e.bytes.len() as u64).sum();
     let budget = (pack::TARGET_ZIP_BYTES * 85 / 100).saturating_sub(used);
     let attach = upload.map(|upload| Attach {
@@ -1129,16 +1145,18 @@ pub fn build_deliverable(
         &card_keys,
         budget,
         attach.as_ref(),
+        &spill,
     );
     entries.extend(im.entries);
     if !im.jsonl.is_empty() {
         entries.push(pack::Entry::text("trace/images_manifest.jsonl", im.jsonl));
     }
-    let section = attachments_section(&im.attachments);
+    let section = attachments_section(&im.attachments) + &preview_attachments_section(&spill.packs);
     if !section.is_empty()
         && let Some(e) = entries.iter_mut().find(|e| e.path == "index.md")
     {
-        e.bytes.extend_from_slice(section.as_bytes());
+        let text = mark_spilled_previews(&String::from_utf8_lossy(&e.bytes), &spill);
+        e.bytes = (text + &section).into_bytes();
     }
 
     let name = format!(
@@ -1152,7 +1170,15 @@ pub fn build_deliverable(
     let mut built = pack::build(&name, &entries, &out)?;
     built.summary = review_summary(round, cfg, judgements, &card_keys, extra_gaps).replacen(
         "\n交付物：",
-        &match attachments_summary(&im.attachments) {
+        &match [
+            attachments_summary(&im.attachments),
+            preview_attachments_summary(&spill.packs),
+        ]
+        .into_iter()
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        {
             l if l.is_empty() => "\n交付物：".to_string(),
             l => format!("\n{l}\n交付物："),
         },
@@ -1883,8 +1909,236 @@ pub struct ImagesManifest {
 }
 
 /// 单个附件包凑到多大就换下一个：按打包目标算，留 4MB 给 zip 目录。
-/// 同一条目不拆包，所以单条原文件比这还大时那一包会超出它，只要不过兜底上限就照常交
+/// 同一条目尽量放在同一包；单条比一包还大时按张拆到相邻几包（见 [`group_for_attach`]）
 const ATTACH_MAX_BYTES: u64 = pack::TARGET_ZIP_BYTES - 4 * 1024 * 1024;
+
+/// 一个待打的附件包：含哪些条目、哪些文件（`ids` 与 `entries` 一一对应，原文件用地址、预览用包内路径）
+#[derive(Default)]
+struct Group {
+    keys: Vec<String>,
+    ids: Vec<String>,
+    entries: Vec<pack::Entry>,
+    bytes: u64,
+}
+
+/// 按条目凑附件包，每包凑到 `max` 就换下一包。同一条目尽量放在同一包；单条比一包还大时按张拆到相邻几包
+///（11-11 r105：一条的原文件就 64MB，原先同条目绝不拆，那一包超过当时 48MB 的上限没交上，成了缺口）
+fn group_for_attach(items: Vec<(String, Vec<(String, pack::Entry)>)>, max: u64) -> Vec<Group> {
+    fn flush(groups: &mut Vec<Group>, cur: &mut Group) {
+        if !cur.entries.is_empty() {
+            groups.push(std::mem::take(cur));
+        }
+    }
+    let mut groups = Vec::new();
+    let mut cur = Group::default();
+    for (key, files) in items {
+        if files.is_empty() {
+            continue;
+        }
+        let size: u64 = files.iter().map(|(_, e)| e.bytes.len() as u64).sum();
+        if size <= max && cur.bytes + size > max {
+            flush(&mut groups, &mut cur);
+        }
+        for (id, e) in files {
+            let n = e.bytes.len() as u64;
+            if size > max && cur.bytes + n > max {
+                flush(&mut groups, &mut cur);
+            }
+            if cur.keys.last() != Some(&key) {
+                cur.keys.push(key.clone());
+            }
+            cur.bytes += n;
+            cur.ids.push(id);
+            cur.entries.push(e);
+        }
+    }
+    flush(&mut groups, &mut cur);
+    groups
+}
+
+/// `images/{条目键}_{原帖第 N 张}.jpg` → (条目键, N)；没有序号的（每条一张的封面预览）N = 0
+fn image_key(path: &str) -> (&str, i64) {
+    let file = path.trim_start_matches("images/");
+    let stem = file.rsplit_once('.').map(|(a, _)| a).unwrap_or(file);
+    match stem
+        .rsplit_once('_')
+        .and_then(|(k, n)| Some((k, n.parse::<i64>().ok()?)))
+    {
+        Some(x) => x,
+        None => (stem, 0),
+    }
+}
+
+/// 挪出主包的预览：交上去的预览附件、每张在哪一包。
+#[derive(Default)]
+pub struct PreviewSpill {
+    /// 交上去的预览附件。只记传成功的——传失败的那包预览已放回主包，不算缺口
+    pub packs: Vec<AttachOut>,
+    /// 预览文件（`images/…`）→ `packs` 下标
+    pub placed: HashMap<String, usize>,
+    /// 挪出主包的预览本身：清单照样逐张写
+    pub moved: Vec<pack::Entry>,
+}
+
+/// 主包里的东西（预览 + 台账等）超过 `limit` 时，把**选题单卡片以外**条目的预览整条挪进预览附件，
+/// 按条目在包里出现的先后挪，挪到不超过 `limit` 为止。卡片的预览留在主包：选题单与联系图要直接看。
+/// 没有上传通道、打包或上传失败的，那一包预览放回主包——兜底上限够大，宁可包大也不丢预览。
+fn spill_previews(
+    entries: &mut Vec<pack::Entry>,
+    cards: &[String],
+    limit: u64,
+    attach: Option<&Attach<'_>>,
+) -> PreviewSpill {
+    let mut out = PreviewSpill::default();
+    let Some(a) = attach else {
+        return out;
+    };
+    let mut used: u64 = entries.iter().map(|e| e.bytes.len() as u64).sum();
+    if used <= limit {
+        return out;
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut size: HashMap<String, u64> = HashMap::new();
+    for e in entries.iter().filter(|e| e.path.starts_with("images/")) {
+        let k = image_key(&e.path).0;
+        if cards.iter().any(|c| c == k) {
+            continue;
+        }
+        if !size.contains_key(k) {
+            order.push(k.to_string());
+        }
+        *size.entry(k.to_string()).or_default() += e.bytes.len() as u64;
+    }
+    let mut items: Vec<(String, Vec<(String, pack::Entry)>)> = Vec::new();
+    for k in order {
+        if used <= limit {
+            break;
+        }
+        used = used.saturating_sub(size[&k]);
+        items.push((k, Vec::new()));
+    }
+    if items.is_empty() {
+        return out;
+    }
+    let mut keep = Vec::with_capacity(entries.len());
+    for e in std::mem::take(entries) {
+        let slot = if e.path.starts_with("images/") {
+            let k = image_key(&e.path).0;
+            items.iter().position(|(kk, _)| kk == k)
+        } else {
+            None
+        };
+        match slot {
+            Some(i) => items[i].1.push((e.path.clone(), e)),
+            None => keep.push(e),
+        }
+    }
+    *entries = keep;
+    for (i, g) in group_for_attach(items, ATTACH_MAX_BYTES)
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("{}{:02}", a.prefix, i + 1);
+        let res = pack::build(&name, &g.entries, &a.dir.join(format!("{name}.zip")))
+            .map_err(|e| format!("打包失败：{e:#}"))
+            .and_then(|b| upload_cached(a, &b).map(|url| (b, url)));
+        match res {
+            Ok((b, url)) => {
+                let idx = out.packs.len();
+                for e in &g.entries {
+                    out.placed.insert(e.path.clone(), idx);
+                }
+                out.packs.push(AttachOut {
+                    name,
+                    sha256: b.sha256,
+                    bytes: b.bytes,
+                    files: g.entries.len(),
+                    keys: g.keys,
+                    url: Ok(url),
+                });
+                out.moved.extend(g.entries);
+            }
+            Err(why) => {
+                tracing::warn!(附件 = %name, 原因 = %why, "预览附件没交上，这一包预览放回主包");
+                entries.extend(g.entries);
+            }
+        }
+    }
+    out
+}
+
+/// 「随包图片」一节里，预览挪进附件的条目后注明在哪个附件：主编按相对链接在主包里找不到，要知道去哪找
+fn mark_spilled_previews(index: &str, spill: &PreviewSpill) -> String {
+    if spill.placed.is_empty() {
+        return index.to_string();
+    }
+    let Some(start) = index.find("\n## 随包图片") else {
+        return index.to_string();
+    };
+    let end = index[start + 1..]
+        .find("\n#")
+        .map_or(index.len(), |i| start + 1 + i);
+    let mut by_key: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (path, &i) in &spill.placed {
+        let names = by_key.entry(image_key(path).0).or_default();
+        let n = spill.packs[i].name.as_str();
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let mut sec = index[start..end].to_string();
+    for (k, mut names) in by_key {
+        names.sort();
+        let zips: Vec<String> = names.iter().map(|n| format!("{n}.zip")).collect();
+        sec = sec.replacen(
+            &format!("- `{k}`："),
+            &format!("- `{k}`：（预览在 {} 里）", zips.join("、")),
+            1,
+        );
+    }
+    format!("{}{sec}{}", &index[..start], &index[end..])
+}
+
+/// index 里的「预览附件」一节：逐包写链接、字节、SHA、含哪些条目
+fn preview_attachments_section(packs: &[AttachOut]) -> String {
+    if packs.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "\n## 预览附件（主包放不下的选题单卡片以外条目的预览）\n\n预览太多、主包放不下时，选题单卡片以外条目的预览整条挪进独立 zip；解压后 `images/` 下的文件名与「随包图片」一节所列相同，那一节在这些条目后注明所在附件。逐图的地址、像素、字节、SHA-256 与所在附件见 `trace/images_manifest.jsonl`（`preview.attachment`）。选题单卡片的预览都在主包。\n\n",
+    );
+    for a in packs {
+        if let Ok(url) = &a.url {
+            s.push_str(&format!(
+                "- [{}.zip]({url})：{} 张，{} 字节，SHA-256 `{}`；条目 {}\n",
+                a.name,
+                a.files,
+                a.bytes,
+                a.sha256,
+                a.keys
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+    }
+    s
+}
+
+/// 交付摘要里的一行：预览附件几包、几张、多大
+fn preview_attachments_summary(packs: &[AttachOut]) -> String {
+    if packs.is_empty() {
+        return String::new();
+    }
+    let files: usize = packs.iter().map(|a| a.files).sum();
+    let bytes: u64 = packs.iter().map(|a| a.bytes).sum();
+    format!(
+        "预览附件：{} 包 {files} 张 {:.1}MB（主包放不下的卡片以外条目预览，链接见 index「预览附件」）",
+        packs.len(),
+        bytes as f64 / 1_048_576.0
+    )
+}
 
 /// 附件包打好后传上去。同名同 SHA 传过就用记下的链接，不重传——
 /// 返工重导很常见（r94 v1→v2 隔了 4 分钟），每次重传几百 MB 要好几分钟
@@ -2025,6 +2279,7 @@ fn images_manifest(
     priority: &[String],
     budget: u64,
     attach: Option<&Attach<'_>>,
+    spill: &PreviewSpill,
 ) -> ImagesManifest {
     const VERSION_NOTE: &str = "csw 来源库存档版本（来源库只存这一档，01 不另取原帖最高档；原图在 05 配图时经 hires-service 取）";
     struct Row {
@@ -2036,16 +2291,13 @@ fn images_manifest(
     }
     let mut rows = Vec::new();
     let mut keys: Vec<String> = Vec::new();
-    for e in entries.iter().filter(|e| e.path.starts_with("images/")) {
-        let file = e.path.trim_start_matches("images/");
-        let stem = file.rsplit_once('.').map(|(a, _)| a).unwrap_or(file);
-        let (key, n) = match stem
-            .rsplit_once('_')
-            .and_then(|(k, n)| Some((k, n.parse::<i64>().ok()?)))
-        {
-            Some(x) => x,
-            None => (stem, 0),
-        };
+    // 挪进预览附件的预览也逐张写：它们不在主包，但仍是这一版交付的一部分
+    for e in entries
+        .iter()
+        .chain(spill.moved.iter())
+        .filter(|e| e.path.starts_with("images/"))
+    {
+        let (key, n) = image_key(&e.path);
         if !keys.iter().any(|k| k == key) {
             keys.push(key.to_string());
         }
@@ -2115,17 +2367,7 @@ fn images_manifest(
     let mut attached: HashMap<String, (usize, String)> = HashMap::new(); // 地址 → (第几包, 包内路径)
     let mut attachments: Vec<AttachOut> = Vec::new();
     if let Some(a) = attach {
-        struct Group {
-            keys: Vec<String>,
-            entries: Vec<pack::Entry>,
-            bytes: u64,
-        }
-        let mut groups: Vec<Group> = Vec::new();
-        let mut cur = Group {
-            keys: vec![],
-            entries: vec![],
-            bytes: 0,
-        };
+        let mut items: Vec<(String, Vec<(String, pack::Entry)>)> = Vec::new();
         let mut seen: std::collections::HashSet<String> = Default::default();
         let mut seen_keys: std::collections::HashSet<&str> = Default::default();
         for key in priority {
@@ -2133,7 +2375,6 @@ fn images_manifest(
                 continue;
             }
             let mut files = Vec::new();
-            let mut size = 0u64;
             for r in rows.iter().filter(|r| &r.key == key) {
                 if let Some((url, _)) = &r.src
                     && let Some(Ok(raw)) = originals.get(url)
@@ -2141,32 +2382,16 @@ fn images_manifest(
                     && seen.insert(url.clone())
                 {
                     let name = format!("source_images/{}", r.path.trim_start_matches("images/"));
-                    size += raw.len() as u64;
                     files.push((url.clone(), pack::Entry::binary(&name, raw.clone())));
                 }
             }
-            if files.is_empty() {
-                continue;
-            }
-            if !cur.entries.is_empty() && cur.bytes + size > ATTACH_MAX_BYTES {
-                groups.push(std::mem::replace(
-                    &mut cur,
-                    Group {
-                        keys: vec![],
-                        entries: vec![],
-                        bytes: 0,
-                    },
-                ));
-            }
-            cur.keys.push(key.clone());
-            cur.bytes += size;
-            for (url, e) in files {
-                attached.insert(url, (groups.len(), e.path.clone()));
-                cur.entries.push(e);
-            }
+            items.push((key.clone(), files));
         }
-        if !cur.entries.is_empty() {
-            groups.push(cur);
+        let groups = group_for_attach(items, ATTACH_MAX_BYTES);
+        for (i, g) in groups.iter().enumerate() {
+            for (url, e) in g.ids.iter().zip(&g.entries) {
+                attached.insert(url.clone(), (i, e.path.clone()));
+            }
         }
         for (i, g) in groups.into_iter().enumerate() {
             let name = format!("{}{:02}", a.prefix, i + 1);
@@ -2216,6 +2441,15 @@ fn images_manifest(
                 "downloaded_at": r.src.as_ref().and_then(|s| s.1.clone()),
             },
         });
+        if let Some(a) = spill.placed.get(&r.path).and_then(|&i| spill.packs.get(i)) {
+            line["preview"]["attachment"] = serde_json::json!({
+                "name": format!("{}.zip", a.name),
+                "url": a.url.as_ref().ok(),
+                "bytes": a.bytes,
+                "sha256": a.sha256,
+            });
+            line["preview"]["note"] = "主包放不下，预览在预览附件里，file 是附件内路径".into();
+        }
         match &r.src {
             None => {
                 line["status"] =
@@ -2904,10 +3138,28 @@ mod tests {
                 })
                 .collect()
         };
-        let im = images_manifest(&conn, 768, &entries, &fetch, &[], u64::MAX, None);
+        let im = images_manifest(
+            &conn,
+            768,
+            &entries,
+            &fetch,
+            &[],
+            u64::MAX,
+            None,
+            &PreviewSpill::default(),
+        );
         let (m, extra) = (im.jsonl, im.entries);
         // 预算不够时原文件不随包，清单照样记字节与 SHA（10-23 r86：446MB 超限）
-        let im0 = images_manifest(&conn, 768, &entries, &fetch, &[], 3, None);
+        let im0 = images_manifest(
+            &conn,
+            768,
+            &entries,
+            &fetch,
+            &[],
+            3,
+            None,
+            &PreviewSpill::default(),
+        );
         let (m0, extra0) = (im0.jsonl, im0.entries);
         assert!(extra0.is_empty());
         let r0: serde_json::Value = serde_json::from_str(m0.lines().next().unwrap()).unwrap();
@@ -3027,7 +3279,16 @@ mod tests {
         };
         // 卡片只有 aaa、bbb；预算 0 → 一个都不进主包
         let cards = vec!["aaa-000001".to_string(), "bbb-000002".to_string()];
-        let im = images_manifest(&conn, 768, &entries, &fetch, &cards, 0, Some(&a));
+        let im = images_manifest(
+            &conn,
+            768,
+            &entries,
+            &fetch,
+            &cards,
+            0,
+            Some(&a),
+            &PreviewSpill::default(),
+        );
         assert!(im.entries.is_empty());
         assert_eq!(im.attachments.len(), 1);
         let att = &im.attachments[0];
@@ -3067,7 +3328,16 @@ mod tests {
             "{sec}"
         );
         // 同内容重导：用记下的链接，不重传
-        let again = images_manifest(&conn, 768, &entries, &fetch, &cards, 0, Some(&a));
+        let again = images_manifest(
+            &conn,
+            768,
+            &entries,
+            &fetch,
+            &cards,
+            0,
+            Some(&a),
+            &PreviewSpill::default(),
+        );
         assert_eq!(calls.get(), 1);
         assert_eq!(again.attachments[0].url, im.attachments[0].url);
 
@@ -3079,7 +3349,16 @@ mod tests {
             prefix: "r94_原图附件".into(),
             upload: &bad,
         };
-        let im2 = images_manifest(&conn, 768, &entries, &fetch, &cards, 0, Some(&a2));
+        let im2 = images_manifest(
+            &conn,
+            768,
+            &entries,
+            &fetch,
+            &cards,
+            0,
+            Some(&a2),
+            &PreviewSpill::default(),
+        );
         let r2 = im2
             .jsonl
             .lines()
@@ -3091,6 +3370,177 @@ mod tests {
         assert!(r2["source"]["note"].as_str().unwrap().contains("HTTP 413"));
         assert!(attachments_section(&im2.attachments).contains("**缺口**"));
         assert!(attachments_summary(&im2.attachments).contains("1 包没交上"));
+    }
+
+    /// 11-11 r105：一条原文件就 64MB。同条目尽量同包，单条比一包还大才按张拆，每包不超过上限
+    #[test]
+    fn 单条比一包还大时按张拆() {
+        let f = |k: &str, n: usize, size: usize| {
+            (
+                k.to_string(),
+                (0..n)
+                    .map(|i| {
+                        (
+                            format!("{k}/{i}"),
+                            pack::Entry::binary(&format!("x/{k}_{i}.jpg"), vec![0u8; size]),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let groups = group_for_attach(
+            vec![f("a", 2, 30), f("big", 5, 40), f("b", 1, 50), f("c", 3, 30)],
+            100,
+        );
+        let keys: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|g| g.keys.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                vec!["a", "big"],
+                vec!["big"],
+                vec!["big"],
+                vec!["b"],
+                vec!["c"]
+            ]
+        );
+        for g in &groups {
+            assert!(g.bytes <= 100, "{}", g.bytes);
+            assert_eq!(g.ids.len(), g.entries.len());
+        }
+        // big 的 5 张都在，且按原顺序
+        let big: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.ids.iter())
+            .filter(|id| id.starts_with("big/"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(big, vec!["big/0", "big/1", "big/2", "big/3", "big/4"]);
+        // 没超的条目不拆
+        assert_eq!(groups[4].ids, vec!["c/0", "c/1", "c/2"]);
+    }
+
+    /// 11-11 r105：预览与台账就超过主包目标。卡片以外条目的预览整条挪进预览附件，卡片的留在主包；
+    /// 清单逐张写所在附件，index「随包图片」该条后注明；传失败的那包放回主包，不丢预览
+    #[test]
+    fn 主包放不下的卡片以外预览进预览附件() {
+        let index = "# 情报逐条\n\n## 随包图片（按条目）\n\n- `aaa-000001`：images/aaa-000001_1.jpg\n- `bbb-000002`：images/bbb-000002_1.jpg、images/bbb-000002_2.jpg\n- `ccc-000003`：images/ccc-000003_1.jpg\n\n## 归档原图\n\n- `bbb-000002`：2 张\n";
+        let make = || {
+            let mut v = vec![pack::Entry::text("index.md", index)];
+            for (key, n) in [("aaa-000001", 1), ("bbb-000002", 2), ("ccc-000003", 1)] {
+                for i in 0..n {
+                    v.push(pack::Entry::binary(
+                        &format!("images/{key}_{}.jpg", i + 1),
+                        vec![key.as_bytes()[0]; 100],
+                    ));
+                }
+            }
+            v
+        };
+        let mut entries = make();
+        let total: u64 = entries.iter().map(|e| e.bytes.len() as u64).sum();
+        let dir = tempdir::TempDir::new("spill").unwrap();
+        let up = |b: &pack::Built| -> Result<String, String> {
+            Ok(format!("https://oss.example/blobs/{}", b.sha256))
+        };
+        let a = Attach {
+            dir: dir.path().to_path_buf(),
+            prefix: "r105_预览附件".into(),
+            upload: &up,
+        };
+        let cards = vec!["aaa-000001".to_string()];
+
+        // 不超就不动
+        let none = spill_previews(&mut entries, &cards, total, Some(&a));
+        assert!(none.packs.is_empty() && none.moved.is_empty());
+        assert_eq!(entries.len(), 5);
+
+        // 要降 150：bbb 整条（200）挪走就够，ccc 留下；卡片 aaa 不动
+        let spill = spill_previews(&mut entries, &cards, total - 150, Some(&a));
+        assert_eq!(spill.packs.len(), 1);
+        assert_eq!(spill.packs[0].name, "r105_预览附件01");
+        assert_eq!(spill.packs[0].keys, vec!["bbb-000002".to_string()]);
+        assert_eq!(spill.moved.len(), 2);
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"images/aaa-000001_1.jpg"));
+        assert!(paths.contains(&"images/ccc-000003_1.jpg"));
+        assert!(!paths.iter().any(|p| p.starts_with("images/bbb")));
+        // 附件里文件名不变、字节不变
+        let z = std::fs::File::open(dir.path().join("r105_预览附件01.zip")).unwrap();
+        let mut z = zip::ZipArchive::new(z).unwrap();
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(
+            &mut z
+                .by_name("r105_预览附件01/images/bbb-000002_2.jpg")
+                .unwrap(),
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(b, vec![b'b'; 100]);
+
+        // index：只改「随包图片」一节里挪走的那条
+        let idx = mark_spilled_previews(index, &spill);
+        assert!(
+            idx.contains(
+                "- `bbb-000002`：（预览在 r105_预览附件01.zip 里）images/bbb-000002_1.jpg"
+            ),
+            "{idx}"
+        );
+        assert!(idx.contains("- `ccc-000003`：images/ccc-000003_1.jpg"));
+        assert!(idx.contains("## 归档原图\n\n- `bbb-000002`：2 张"), "{idx}");
+        let sec = preview_attachments_section(&spill.packs);
+        assert!(
+            sec.contains("[r105_预览附件01.zip](https://oss.example/blobs/"),
+            "{sec}"
+        );
+        assert!(preview_attachments_summary(&spill.packs).contains("1 包 2 张"));
+
+        // 清单：挪走的预览照样逐张写，并写所在附件
+        let conn = csw_collector_core::store::open_in_memory().unwrap();
+        let fetch = |_: &[String]| -> HashMap<String, Result<Vec<u8>, String>> { HashMap::new() };
+        let im = images_manifest(&conn, 768, &entries, &fetch, &cards, 0, None, &spill);
+        let rows: Vec<serde_json::Value> = im
+            .jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        let of = |f: &str| rows.iter().find(|r| r["file"] == f).unwrap().clone();
+        let r = of("images/bbb-000002_2.jpg");
+        assert_eq!(r["preview"]["attachment"]["name"], "r105_预览附件01.zip");
+        assert_eq!(r["preview"]["attachment"]["sha256"], spill.packs[0].sha256);
+        assert!(of("images/aaa-000001_1.jpg")["preview"]["attachment"].is_null());
+
+        // 限到 0 也只挪卡片以外的
+        let mut e0 = make();
+        let dir0 = tempdir::TempDir::new("spill0").unwrap();
+        let a0 = Attach {
+            dir: dir0.path().to_path_buf(),
+            prefix: "r105_预览附件".into(),
+            upload: &up,
+        };
+        let s0 = spill_previews(&mut e0, &cards, 0, Some(&a0));
+        assert_eq!(s0.moved.len(), 3);
+        assert!(e0.iter().any(|e| e.path == "images/aaa-000001_1.jpg"));
+
+        // 传失败：那一包放回主包，不记附件、不丢预览
+        let bad = |_: &pack::Built| -> Result<String, String> { Err("HTTP 413".into()) };
+        let mut e2 = make();
+        let dir2 = tempdir::TempDir::new("spill2").unwrap();
+        let a2 = Attach {
+            dir: dir2.path().to_path_buf(),
+            prefix: "r105_预览附件".into(),
+            upload: &bad,
+        };
+        let s2 = spill_previews(&mut e2, &cards, 0, Some(&a2));
+        assert!(s2.packs.is_empty() && s2.moved.is_empty() && s2.placed.is_empty());
+        assert_eq!(e2.len(), 5);
+        // 没有上传通道：不动
+        let mut e3 = make();
+        assert!(spill_previews(&mut e3, &cards, 0, None).moved.is_empty());
+        assert_eq!(e3.len(), 5);
     }
 
     #[test]
