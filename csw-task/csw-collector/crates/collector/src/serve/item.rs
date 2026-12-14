@@ -82,6 +82,8 @@ pub async fn run_material(
         }
     };
     let mut item = item;
+    // 打不开或被截断的文件不进图位（多帧 JPEG 是正常文件，照用）
+    drop_unreadable(&mut item);
     // 重新派工（退修）时，派工单里写着这次要补什么图。工作台只会在原帖已有的图里重排图位，
     // 不会找新图源：要求原文进包，并记一条决定级缺口，交给人判断要求是否满足
     //（10-02 r60 Van 退修：LFE 要翻转后侧视、MINIMAL WORKS 要整顶全貌，v2 却写「缺口 0 条」直通）
@@ -116,30 +118,27 @@ pub async fn run_material(
         let text = ledger::get_candidate(conn, item_key)?
             .map(|c| c.text)
             .unwrap_or_default();
-        Some(super::official::supplement(conn, cfg, svc, &mut item, &text, &note).await)
+        let r = super::official::supplement(conn, cfg, svc, &mut item, &text, &note).await;
+        drop_unreadable(&mut item);
+        Some(r)
     } else {
         None
     };
     if redo && planned.is_none() {
         let after = material::pick_figures(&item.shots, material::FIGURE_SLOTS).len();
-        // 修订派工要补图，官网也没补到一张新的：报失败写明查了什么，不交同图的新版本
-        //（10-26 r89 #1849、#1863：两次交回原帖那一张，主编要的是「做不到就 fail」）
+        // 修订派工要补图，官网也没补到一张新的：交回现有的图，缺口里写明没补到、查过什么。
+        // 10-26（r89 #1849、#1863）起这里是报失败，12-15 改回交付：已通过的 05 被重开后再失败，
+        // 引擎不会让 07 就绪（合流只认上游 passed），整期卡死；而常设口径是「有几张用几张」。
+        // 交回的包和上一版同图，靠下面这条缺口说清楚，不让人以为补上了。
         if after < material::FIGURE_SLOTS && official.as_ref().is_none_or(|r| r.added == 0) {
-            rounds::end_step(
-                conn,
-                step.id,
-                StepStatus::Failed,
-                &serde_json::json!({"图": item.shots.len(), "能当配图": after}),
-                "修订要补图，官网补采没有新图",
-            )?;
-            anyhow::bail!(
-                "修订派工要补图，工作台补不到：原帖能当配图的只有 {after} 张；官网补采{}。\
-                 不交同图的新版本，需人工补采，或由主编定单图例外／替题",
+            item.gaps.push(format!(
+                "**这次修订要补的图没有补到，包里仍是上一版的 {after} 张**：官网补采{}。\
+                 按常设口径有几张用几张；要更多的图只能人工提供原文件",
                 official
                     .as_ref()
                     .map(|r| format!("——{}", r.summary()))
                     .unwrap_or_else(|| "没开".into())
-            );
+            ));
         }
         item.gaps.push(format!(
             "本次派工的修订要求工作台没有逐条核对：原帖 {} 张图{}。要求里点名的画面若不在下面「素材核对」的逐张说明里，\
@@ -172,7 +171,9 @@ pub async fn run_material(
         "",
     )?;
 
+    let files = file_checks(&item, &picked);
     let mut body = material::material_body(&item, &picked);
+    body.push_str(&files.section);
     if let Some(p) = plan.as_ref() {
         body.push_str(&format!(
             "\n## 图位依据\n\n图位按已通过的 04（任务 #{} 交付 #{} v{}）「图位说明」配：原帖里的图按画面在高清图里找同一张；\
@@ -196,7 +197,7 @@ pub async fn run_material(
             detail,
             "05-配图与素材核",
             item_key,
-            checks_material(&item, picked.len()),
+            checks_material(&item, picked.len(), &files),
         ),
         body,
         &item,
@@ -1044,9 +1045,101 @@ fn meta_for(
 }
 
 /// 05 的自检逐条。**如实写**——挑不出图位就说挑不出来。
-fn checks_material(item: &ItemShots, picked: usize) -> Vec<String> {
+/// 打不开或被截断的图从这条里拿掉，并记一条缺口。多帧 JPEG 是正常文件，不动。
+fn drop_unreadable(item: &mut ItemShots) {
+    let mut gaps = Vec::new();
+    item.shots
+        .retain(|s| match super::integrity::check(&s.bytes) {
+            Ok(_) => true,
+            Err(why) => {
+                gaps.push(format!(
+                    "第 {} 张打不开，没有进图位：{why}（{}）",
+                    s.ordinal + 1,
+                    s.url
+                ));
+                false
+            }
+        });
+    item.gaps.extend(gaps);
+}
+
+/// 图位用图的文件核对：写进包的一节，和自检用的计数。
+struct FileChecks {
+    section: String,
+    ok: usize,
+    multi_frame: usize,
+    failed: usize,
+}
+
+fn file_checks(item: &ItemShots, picked: &[&Shot]) -> FileChecks {
+    let mut out = FileChecks {
+        section: String::new(),
+        ok: 0,
+        multi_frame: 0,
+        failed: 0,
+    };
+    if picked.is_empty() {
+        return out;
+    }
+    let mut rows = String::new();
+    for (i, s) in picked.iter().enumerate() {
+        let file = s.file(&item.item_key);
+        match super::integrity::check(&s.bytes) {
+            Ok(c) => {
+                out.ok += 1;
+                if c.frames > 1 {
+                    out.multi_frame += 1;
+                }
+                rows.push_str(&format!(
+                    "| {} | `{file}` | {} | {}×{} | {} | {} | 完整，主帧解码通过 |\n",
+                    i + 1,
+                    c.format,
+                    c.width,
+                    c.height,
+                    s.bytes.len(),
+                    if c.frames > 1 {
+                        format!("{}（主图 + 附帧）", c.frames)
+                    } else {
+                        "1".into()
+                    },
+                ));
+            }
+            Err(why) => {
+                out.failed += 1;
+                rows.push_str(&format!(
+                    "| {} | `{file}` | —— | —— | {} | —— | **打不开：{why}** |\n",
+                    i + 1,
+                    s.bytes.len()
+                ));
+            }
+        }
+    }
+    out.section = format!(
+        "\n## 文件核对\n\n工作台在提交前逐张打开过图位用图：文件尾完整、主帧能完整解码、多帧文件的每一帧都在文件内且首尾标记齐全。\
+         **多帧 JPEG 是正常文件**——Instagram 的 HDR 照片就是「主图 + 一张小尺寸增益图」，用的是主图，不需要再验附帧，也不需要去掉附帧。\n\n\
+         | 图位 | 文件 | 格式 | 像素 | 字节 | 帧数 | 结论 |\n|---|---|---|---|---|---|---|\n{rows}"
+    );
+    out
+}
+
+fn checks_material(item: &ItemShots, picked: usize, files: &FileChecks) -> Vec<String> {
     let recognized = item.shots.iter().filter(|s| s.desc.is_some()).count();
+    let file_line = if files.failed > 0 {
+        format!(
+            "图位用图 {} 张里有 {} 张打不开，见「文件核对」",
+            files.ok + files.failed,
+            files.failed
+        )
+    } else if files.multi_frame > 0 {
+        format!(
+            "图位用图 {} 张逐张完整解码通过；其中多帧 JPEG {} 张（HDR 主图 + 增益图，属正常，不必再验附帧）",
+            files.ok, files.multi_frame
+        )
+    } else {
+        format!("图位用图 {} 张逐张完整解码通过", files.ok)
+    };
     vec![
+        file_line,
         // 说清是哪一层的「原图」：来源库只有 640 档（10-02 r60 Van：预览里的图都比较模糊）
         format!(
             "来源库转存图 {} 张（Bright Data 640px 档，不是 Instagram 最大档）",

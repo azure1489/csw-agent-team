@@ -123,7 +123,7 @@ impl Shot {
             self.ext.trim()
         }
     }
-    fn file(&self, item_key: &str) -> String {
+    pub fn file(&self, item_key: &str) -> String {
         format!(
             "images/{}_{:02}.{}",
             safe_name(item_key),
