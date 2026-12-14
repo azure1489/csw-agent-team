@@ -34,7 +34,17 @@ func (e *Engine) HubNotice(ctx context.Context, hub domain.Agent, role domain.Ro
 		}
 	}
 	if len(roles) == 0 {
-		return domain.BadRequest("to_required", "to 不能为空：写收件角色（如 van、collector、writer）")
+		return domain.BadRequest("to_required", "to 不能为空：写收件角色（如 van、writer、publisher）")
+	}
+	// 2026-12 r137–r140：主编四期给程序执行的情报收集员发了 190 条群消息、每条限时等回件，
+	// 对方一条也收不到，05 一次没被重开过，三期停在 07。
+	for _, r := range roles {
+		if e.programRoles[r] {
+			return domain.Conflict("program_role", "角色 "+r+" 由程序执行，不读群消息，这条不会有人收到，未发送。"+
+				"要它返工：对它的任务 POST /tasks/{id}/reopen 再 POST /tasks/{id}/dispatch，把要求写进 editor_note；"+
+				"重派一次仍做不到，就按常设口径处置（少图照用、撤掉有问题的图），不要等它回消息。"+
+				"发给其他角色的消息请把 "+r+" 从 to 里去掉后重发")
+		}
 	}
 	return e.store.Tx(ctx, func(q *sqlite.Queries) error {
 		run, wf, err := hubRun(ctx, q, role, runID, "发群消息")

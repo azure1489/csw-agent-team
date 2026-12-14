@@ -16,10 +16,25 @@ import (
 // Engine 工作流引擎。
 type Engine struct {
 	store *sqlite.Store
+	// programRoles 由程序执行、不读群消息的角色（见 SetProgramRoles）。
+	programRoles map[string]bool
 }
 
 // New 构造引擎。
 func New(store *sqlite.Store) *Engine { return &Engine{store: store} }
+
+// SetProgramRoles 登记由程序执行的角色：它们只轮询引擎接单，不进群、不被 @ 唤醒，
+// 发给它们的群消息没有人读。中枢对这些角色发群消息会被拒绝（HubNotice），
+// 要它们返工只能重开并派工。启动时调用一次，之后只读。
+func (e *Engine) SetProgramRoles(roles []string) {
+	m := make(map[string]bool, len(roles))
+	for _, r := range roles {
+		if r = strings.TrimSpace(r); r != "" {
+			m[r] = true
+		}
+	}
+	e.programRoles = m
+}
 
 // 派工单文档类型。
 const dispatchDocType = "派工单"

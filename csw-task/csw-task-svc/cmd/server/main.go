@@ -50,6 +50,7 @@ func main() {
 
 	store := sqlite.New(db)
 	eng := engine.New(store)
+	eng.SetProgramRoles(cfg.NoticeProgramRoles)
 	srv := server.New(store, eng, blobs, cfg, log)
 
 	// notifier：引擎单写群播报。凭证缺失且非演练时不启动（服务照常），healthz 显示原因。

@@ -57,6 +57,9 @@ type Config struct {
 
 	// SkillMinVersion agent 侧 csw-task skill 的最低版本；task / my-tasks 响应回显，低于则不开工。
 	SkillMinVersion string
+	// NoticeProgramRoles 由程序执行、不读群消息的角色（如情报收集员工作台）。
+	// 中枢给这些角色发群消息会被拒绝并提示改用重开 + 派工。空 = 不限制。
+	NoticeProgramRoles []string
 
 	// ── 数据子系统（syncer）：平台读取走外部命令（包 mp-helper / opencli，可以是 ssh 到持有登录态的主机执行）──
 	SyncWxCmd  string
@@ -93,21 +96,22 @@ func Load() Config {
 		OSSAccessKeySecret: env("CSW_OSS_ACCESS_KEY_SECRET", ""),
 		OSSPrefix:          env("CSW_OSS_PREFIX", "blobs"),
 
-		NotifierEnabled:   envBool("CSW_NOTIFIER_ENABLED", false),
-		NotifierDryRun:    envBool("CSW_NOTIFIER_DRY_RUN", false),
-		NotifierChatKey:   env("CSW_NOTIFIER_CHAT_KEY", ""),
-		NotifierPoll:      envDuration("CSW_NOTIFIER_POLL", 2*time.Second),
-		OverdueScan:       envDuration("CSW_OVERDUE_SCAN", 60*time.Second),
-		LarkAppID:         env("CSW_LARK_APP_ID", ""),
-		LarkAppSecret:     env("CSW_LARK_APP_SECRET", ""),
-		LarkBaseURL:       strings.TrimRight(env("CSW_LARK_BASE_URL", "https://open.feishu.cn"), "/"),
-		SkillMinVersion:   env("CSW_SKILL_MIN_VERSION", "3.3.0"),
-		SyncWxCmd:         env("CSW_SYNC_WX_CMD", ""),
-		SyncXhsCmd:        env("CSW_SYNC_XHS_CMD", ""),
-		SyncWxMPHelperURL: env("CSW_SYNC_WX_MPHELPER_URL", ""),
-		SyncWxMPHelperKey: env("CSW_SYNC_WX_MPHELPER_KEY", ""),
-		SyncWxAccount:     env("CSW_SYNC_WX_ACCOUNT", "营事编集室"),
-		SyncXhsAccount:    env("CSW_SYNC_XHS_ACCOUNT", "CAMPsomeWHERE"),
+		NotifierEnabled:    envBool("CSW_NOTIFIER_ENABLED", false),
+		NotifierDryRun:     envBool("CSW_NOTIFIER_DRY_RUN", false),
+		NotifierChatKey:    env("CSW_NOTIFIER_CHAT_KEY", ""),
+		NotifierPoll:       envDuration("CSW_NOTIFIER_POLL", 2*time.Second),
+		OverdueScan:        envDuration("CSW_OVERDUE_SCAN", 60*time.Second),
+		LarkAppID:          env("CSW_LARK_APP_ID", ""),
+		LarkAppSecret:      env("CSW_LARK_APP_SECRET", ""),
+		LarkBaseURL:        strings.TrimRight(env("CSW_LARK_BASE_URL", "https://open.feishu.cn"), "/"),
+		SkillMinVersion:    env("CSW_SKILL_MIN_VERSION", "3.3.0"),
+		NoticeProgramRoles: parseCSV(env("CSW_NOTICE_PROGRAM_ROLES", "")),
+		SyncWxCmd:          env("CSW_SYNC_WX_CMD", ""),
+		SyncXhsCmd:         env("CSW_SYNC_XHS_CMD", ""),
+		SyncWxMPHelperURL:  env("CSW_SYNC_WX_MPHELPER_URL", ""),
+		SyncWxMPHelperKey:  env("CSW_SYNC_WX_MPHELPER_KEY", ""),
+		SyncWxAccount:      env("CSW_SYNC_WX_ACCOUNT", "营事编集室"),
+		SyncXhsAccount:     env("CSW_SYNC_XHS_ACCOUNT", "CAMPsomeWHERE"),
 	}
 	cfg.AllowedContentTypes = parseSet(env("CSW_ALLOWED_CONTENT_TYPES",
 		"application/zip,application/x-zip-compressed,application/octet-stream"))

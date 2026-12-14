@@ -196,4 +196,26 @@ func TestHubNotice(t *testing.T) {
 	if target != "van" || cc != "collector" || !strings.Contains(payload, "请确认两图例外") {
 		t.Fatalf("outbox: target=%s cc=%s payload=%s", target, cc, payload)
 	}
+
+	// 由程序执行的角色不读群：主送或抄送里有它就拒绝，不写 outbox，其他角色照发
+	e.SetProgramRoles([]string{"collector"})
+	count := func() (n int) {
+		if err := st.DB().QueryRow(`SELECT COUNT(*) FROM outbox WHERE event_type=? AND run_id=?`,
+			domain.EvtHubNotice, runID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := count()
+	wantCode(t, e.HubNotice(ctx, editor, editorRole, runID, []string{"collector"}, "10 分钟内补件"), "program_role")
+	wantCode(t, e.HubNotice(ctx, editor, editorRole, runID, []string{"van", "collector"}, "请确认"), "program_role")
+	if count() != before {
+		t.Fatal("被拒绝的群消息不应写 outbox")
+	}
+	if err := e.HubNotice(ctx, editor, editorRole, runID, []string{"van"}, "请确认两图例外"); err != nil {
+		t.Fatal(err)
+	}
+	if count() != before+1 {
+		t.Fatal("发给其他角色的群消息应照常写 outbox")
+	}
 }
