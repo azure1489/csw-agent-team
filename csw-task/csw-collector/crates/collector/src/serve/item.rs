@@ -1103,6 +1103,12 @@ fn file_checks(item: &ItemShots, picked: &[&Shot]) -> FileChecks {
                         "1".into()
                     },
                 ));
+                if c.trailing > 0 {
+                    rows.push_str(&format!(
+                        "| | | | | | | 结束标记后另有 {} 字节（网站导出的附加数据，不影响图片） |\n",
+                        c.trailing
+                    ));
+                }
             }
             Err(why) => {
                 out.failed += 1;
