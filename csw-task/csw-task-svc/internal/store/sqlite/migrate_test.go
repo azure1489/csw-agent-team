@@ -748,3 +748,110 @@ func TestDailyNewsV13Draft(t *testing.T) {
 		t.Fatalf("没改的阶段应与 v12 逐字相同：差 %d 段 err=%v", diff, err)
 	}
 }
+
+// TestDailyNewsV14Draft v14 只在文字里写进图片素材的常设口径（2026-12-15），结构、时限与 v13 相同。
+// replace() 找不到锚点时不报错，所以每处新文字都要断言确实写进去了。
+func TestDailyNewsV14Draft(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+	if err := Migrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	var v13, v14 int64
+	var status string
+	if err := db.QueryRow(`SELECT id FROM workflows WHERE wf_key='daily_news' AND version=13`).Scan(&v13); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT id, status FROM workflows WHERE wf_key='daily_news' AND version=14`).Scan(&v14, &status); err != nil {
+		t.Fatalf("v14: %v", err)
+	}
+	if status != "draft" {
+		t.Fatalf("v14 必须停在 draft，got %s", status)
+	}
+	count := func(q string, id int64) int {
+		var n int
+		if err := db.QueryRow(q, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM workflow_stages WHERE workflow_id=?`,
+		`SELECT count(*) FROM workflow_stage_deps WHERE workflow_id=?`,
+		`SELECT count(*) FROM workflow_gates WHERE workflow_id=?`,
+	} {
+		if a, b := count(q, v13), count(q, v14); a != b {
+			t.Fatalf("v14 与 v13 结构不同：%s v13=%d v14=%d", q, a, b)
+		}
+	}
+	var diff int
+	if err := db.QueryRow(`SELECT count(*) FROM workflow_stages a JOIN workflow_stages b ON b.code=a.code
+		WHERE a.workflow_id=? AND b.workflow_id=? AND (a.seq IS NOT b.seq OR a.role_code IS NOT b.role_code
+		OR a.sla_minutes IS NOT b.sla_minutes OR a.action_class IS NOT b.action_class OR a.dispatch_mode IS NOT b.dispatch_mode)`, v13, v14).Scan(&diff); err != nil || diff != 0 {
+		t.Fatalf("v14 的阶段属性应与 v13 一致：差 %d 段 err=%v", diff, err)
+	}
+	field := func(code, col string) string {
+		var s string
+		if err := db.QueryRow(`SELECT `+col+` FROM workflow_stages WHERE workflow_id=? AND code=?`, v14, code).Scan(&s); err != nil {
+			t.Fatalf("%s.%s: %v", code, col, err)
+		}
+		return s
+	}
+	// 每处新文字恰好出现一次
+	want := [][3]string{
+		{"write", "instructions", "配图不足 3 张时按实际张数嵌入"},
+		{"material", "instructions", "仍不足就有几张交几张"},
+		{"material", "instructions", "重派时补不到新图，交回现有的图并写明这次没补到，不报失败"},
+		{"material", "instructions", "第三方摄影、用户投稿这类来源说不清的图标明，由主编撤掉那一张"},
+		{"material", "instructions", "提交前逐张打开图位用图"},
+		{"material", "self_check_criteria", "图位用图最多 3 张"},
+		{"material", "self_check_criteria", "图位用图逐张完整解码通过"},
+		{"material", "acceptance", "少图本身不算不合格"},
+		{"material", "acceptance", "不另做逐帧解码、ICC 或附帧检查"},
+		{"fulltext", "instructions", "同版配图（每则最多 3 张，写明图位）"},
+		{"fulltext", "instructions", "图片的常设口径"},
+		{"fulltext", "instructions", "情报收集员由程序执行，不读群消息"},
+		{"fulltext", "self_check_criteria", "少图的条目已在稿首说明"},
+		{"fulltext", "acceptance", "都不构成停整期的理由"},
+		{"wx_layout", "acceptance", "张数以 07 为准"},
+	}
+	for _, k := range want {
+		got := field(k[0], k[1])
+		if n := strings.Count(got, k[2]); n != 1 {
+			t.Fatalf("v14 %s.%s 应恰好含一次 %q，实际 %d 次", k[0], k[1], k[2], n)
+		}
+		if k[1] == "instructions" {
+			if n := strings.Count(got, "交付物："); n != 1 {
+				t.Fatalf("v14 %s 的「交付物：」应只有一处，实际 %d", k[0], n)
+			}
+		}
+	}
+	// 被替换掉的旧说法不能还留着：「每则 3 张」是三期停在 07 的字面依据
+	for _, k := range [][3]string{
+		{"material", "self_check_criteria", "3 张图对应三个图位"},
+		{"material", "acceptance", "3 张最终配图"},
+		{"material", "instructions", "交主编判断是否需要专项检查"},
+		{"fulltext", "instructions", "每则 3 张"},
+		{"fulltext", "self_check_criteria", "每则 3 张图写明图位"},
+		{"fulltext", "acceptance", "每则 3 张，"},
+		{"wx_layout", "acceptance", "每则 3 张图位置正确"},
+	} {
+		if strings.Contains(field(k[0], k[1]), k[2]) {
+			t.Fatalf("v14 %s.%s 不应再有 %q", k[0], k[1], k[2])
+		}
+	}
+	// 07 的常设口径插在「本阶段只有主编一道闸」之前，那句话仍只有一处
+	ft := field("fulltext", "instructions")
+	if strings.Count(ft, "本阶段只有主编一道闸：") != 1 || strings.Index(ft, "图片的常设口径") > strings.Index(ft, "本阶段只有主编一道闸：") {
+		t.Fatal("v14 07 的常设口径应在「本阶段只有主编一道闸：」之前，且那句只出现一次")
+	}
+	// 没碰的阶段与 v13 逐字相同
+	if err := db.QueryRow(`SELECT count(*) FROM workflow_stages a JOIN workflow_stages b ON b.code=a.code
+		WHERE a.workflow_id=? AND b.workflow_id=? AND a.code NOT IN ('write','material','fulltext','wx_layout')
+		AND (a.instructions IS NOT b.instructions OR a.self_check_criteria IS NOT b.self_check_criteria OR a.acceptance IS NOT b.acceptance)`, v13, v14).Scan(&diff); err != nil || diff != 0 {
+		t.Fatalf("没改的阶段应与 v13 逐字相同：差 %d 段 err=%v", diff, err)
+	}
+}
