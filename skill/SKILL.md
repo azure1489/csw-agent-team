@@ -1,6 +1,6 @@
 ---
 name: csw-task
-version: 3.14.0
+version: 3.14.1
 description: 营事编集室「任务流转服务」客户端 + 编辑部协作协议（v3：daily_news v11 十一阶段、引擎单写群播报）。当 agent 需要在工作流里干活时使用：被群消息 @ 唤醒后查任务、接单、下载上游、干活并一步提交产出或补件；（主编）触发实例、派工、审核、定点编辑、录入授权、代录 Van 决定、取消与重开。封装运行面 HTTP API（bearer 鉴权 / 幂等 / 一步式上传提交），agent 不自己拼 HTTP。触发词：触发流程、开批次、我的任务、接单、提交产出、补件、派工、审核、退回、定点编辑、授权、任务进度、编辑部群、CSW 任务流转。
 ---
 
@@ -248,7 +248,7 @@ curl -fsS -X POST "$BASE/api/v1/runs/$RUN/notices" -H "Authorization: Bearer $TO
   -d '{"to":["van"],"text":"r80 风林火山只有 2 张原图（整体外观 + 三件拆分）。请回复「接受两图」，或指定一张官方第三张图。"}'
 ```
 
-- `to` 写角色码（`van` / `collector` / `writer` / `designer` / `publisher` / `xhswriter` / `reviewer` / `analyst`），可多个；引擎按花名册在开头真 @ 全部收件人，正文原样发出。只有本期中枢能调。
+- `to` 写角色码（`van` / `writer` / `designer` / `publisher` / `xhswriter` / `reviewer` / `analyst`），可多个；**不能写 `collector`**——情报收集员由工作台程序执行，不读群消息，引擎会拒绝（409 `program_role`）。要它返工：`reopen` 它的任务再 `dispatch`，把要求（品牌官网页面链接、要补的画面）写进 `editor_note`，每条最多一次；引擎按花名册在开头真 @ 全部收件人，正文原样发出。只有本期中枢能调。
 - 正文写清要对方做什么、可选的回复，详情放引擎记录；上限 1500 字。
 - 派工、待审、退回、阶段通过等流转播报照旧由引擎自动发，不用再发一遍。
 
